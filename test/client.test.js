@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import nock from 'nock';
 import { VisaHttpClient } from '../src/lib/client.js';
+import { Bot } from '../src/lib/bot.js';
 
 const origin = 'https://ais.usvisa-info.com';
 const prefix = '/en-test/niv';
@@ -195,6 +196,145 @@ for (const missing of ['group link', 'appointment element']) {
       });
     }
 
-    assert.equal(await client.currentAppointment(headers, '123'), '');
+    assert.equal(await client.currentAppointment(headers, '123'), null);
   });
 }
+
+const oldConsulate = 'Consular Appointment: 4 March, 2027, 07:30 Sao Paulo';
+const oldAsc = 'ASC Appointment: 28 February, 2027, 07:15 Sao Paulo';
+const selectedConsulate = 'Consular Appointment: 10 November, 2026, 08:30 Sao Paulo';
+const selectedAsc = 'ASC Appointment: 27 October, 2026, 08:30 Sao Paulo';
+const groupPage = (consulate, asc) =>
+  `<p class="consular-appt">${consulate}</p>${asc === null ? '' : `<p class="asc-appt">${asc}</p>`}`;
+
+function expectGroupPage(body, status = 200) {
+  nock(origin)
+    .get(`${prefix}/schedule/123/continue_actions`)
+    .reply(200, '<a href="/en-test/niv/groups/1">Group</a>', {
+      'Set-Cookie': '_yatri_session=actions; Path=/'
+    })
+    .get(`${prefix}/groups/1`)
+    .matchHeader('Cookie', '_yatri_session=actions')
+    .reply(status, body, { 'Set-Cookie': '_yatri_session=group; Path=/' });
+}
+
+function bookingWithRealConfirmation(t, stableCounter = false) {
+  const bot = new Bot({
+    countryCode: 'test', scheduleId: '123', facilityId: '456',
+    ascFacilityId: '60', consulateWeekdays: [2], ascWeekdays: [2]
+  });
+  bot.client = client;
+  t.mock.method(client, 'checkAvailableDate', async () => ['2026-10-27']);
+  t.mock.method(client, 'checkAvailableTime', async () => '08:30');
+  let submissions = 0;
+  const book = t.mock.method(client, 'book', async () => { submissions++; return true; });
+  t.mock.method(client, 'remainingAttempts', async () => ({
+    kind: 'limited', remaining: stableCounter || submissions === 0 ? 3 : 2
+  }));
+  return { bot, book };
+}
+
+test('slot confirmation: reads both recognized appointment dates and times', async () => {
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc));
+  assert.deepEqual(await client.currentAppointment(headers, '123'), {
+    consulate: { date: '2026-11-10', time: '08:30', text: selectedConsulate },
+    asc: { date: '2026-10-27', time: '08:30', text: selectedAsc }
+  });
+});
+
+test('slot confirmation: failed actions pages stop before following a group link', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/continue_actions`)
+    .reply(503, '<a href="/en-test/niv/groups/1">Group</a>', {
+      'Set-Cookie': '_yatri_session=error; Path=/'
+    });
+  assert.equal(await client.currentAppointment(headers, '123'), null);
+});
+
+test('slot confirmation: HTTP error pages cannot establish a confirmed appointment', async () => {
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc), 503);
+  assert.equal(await client.currentAppointment(headers, '123'), null);
+});
+
+test('slot confirmation: HTML line breaks preserve readable dates and times', async () => {
+  expectGroupPage(
+    '<p class="consular-appt"><strong>Consular Appointment:</strong><br>10 November, 2026, 08:30<br>Sao Paulo</p>' +
+    '<p class="asc-appt"><strong>ASC Appointment:</strong><br>27 October, 2026, 08:30<br>Sao Paulo</p>'
+  );
+  assert.deepEqual(await client.currentAppointment(headers, '123'), {
+    consulate: { date: '2026-11-10', time: '08:30', text: selectedConsulate },
+    asc: { date: '2026-10-27', time: '08:30', text: selectedAsc }
+  });
+});
+
+test('slot confirmation: a consulate-only layout has an explicit absent ASC slot', async () => {
+  expectGroupPage(groupPage(selectedConsulate, null));
+  const appointment = await client.currentAppointment(headers, '123');
+  assert.deepEqual(appointment.consulate, { date: '2026-11-10', time: '08:30', text: selectedConsulate });
+  assert.equal(appointment.asc, null);
+});
+
+for (const dateTime of [
+  '31 February, 2027, 08:30',
+  '4 March, 2027, 25:10',
+  '4 Unknown, 2027, 07:30',
+  '4 March, 2027, 07:30 PM'
+]) {
+  test(`slot confirmation: rejects unreadable calendar/time format ${dateTime}`, async () => {
+    expectGroupPage(groupPage(`Consular Appointment: ${dateTime}`, selectedAsc));
+    assert.equal(await client.currentAppointment(headers, '123'), null);
+  });
+}
+
+test('slot confirmation: conflicting appointment cards are not reduced to the first match', async () => {
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc) +
+        '<p class="consular-appt">Consular Appointment: 11 November, 2026, 08:30 Sao Paulo</p>');
+  assert.equal(await client.currentAppointment(headers, '123'), null);
+});
+
+test('slot confirmation: identical group cards remain readable', async () => {
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc) + groupPage(selectedConsulate, selectedAsc));
+  const appointment = await client.currentAppointment(headers, '123');
+  assert.equal(appointment.consulate.date, '2026-11-10');
+  assert.equal(appointment.asc.date, '2026-10-27');
+});
+
+for (const [description, consulate, asc] of [
+  ['wrong consulate time', 'Consular Appointment: 10 November, 2026, 09:15 Sao Paulo', selectedAsc],
+  ['missing ASC', selectedConsulate, null],
+  ['wrong ASC date', selectedConsulate, 'ASC Appointment: 28 October, 2026, 08:30 Sao Paulo'],
+  ['wrong ASC time', selectedConsulate, 'ASC Appointment: 27 October, 2026, 07:15 Sao Paulo']
+]) {
+  test(`slot confirmation: ${description} cannot be reported as a successful paired booking`, async t => {
+    t.mock.method(process, 'exit', code => { throw new Error(`exit ${code}`); });
+    const { bot, book } = bookingWithRealConfirmation(t);
+    expectGroupPage(groupPage(oldConsulate, oldAsc));
+    expectGroupPage(groupPage(consulate, asc));
+    await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /exit 1/);
+    assert.equal(book.mock.callCount(), 1);
+  });
+}
+
+test('slot confirmation: confirms the complete selected pair exactly once', async t => {
+  const { bot, book } = bookingWithRealConfirmation(t);
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc));
+  assert.equal(await bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), true);
+  assert.equal(book.mock.callCount(), 1);
+});
+
+test('slot confirmation: an unreadable existing ASC prevents a paired POST', async t => {
+  t.mock.method(process, 'exit', code => { throw new Error(`exit ${code}`); });
+  const { bot, book } = bookingWithRealConfirmation(t);
+  expectGroupPage(groupPage(oldConsulate, null));
+  await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /exit 1/);
+  assert.equal(book.mock.callCount(), 0);
+});
+
+test('slot confirmation: an ASC-only change is not an unchanged rejected booking', async t => {
+  t.mock.method(process, 'exit', code => { throw new Error(`exit ${code}`); });
+  const { bot } = bookingWithRealConfirmation(t, true);
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  expectGroupPage(groupPage(oldConsulate, 'ASC Appointment: 1 March, 2027, 07:15 Sao Paulo'));
+  await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /exit 1/);
+});

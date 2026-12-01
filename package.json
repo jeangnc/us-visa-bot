@@ -15,13 +15,13 @@
   "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {
     "cheerio": "^1.0.0-rc.12",
-    "commander": "^14.0.0",
+    "commander": "^15.1.0",
     "dotenv": "^16.4.7",
-    "node-fetch": "^3.3.0"
+    "node-fetch": "^3.3.2"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "globals": "^17.14.0",
     "nock": "^15.0.6"
   }

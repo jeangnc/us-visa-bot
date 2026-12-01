@@ -34,6 +34,11 @@ export function getConfig() {
 }
 
 function validateConfig(config) {
+  if (config.ascWeekdays && !config.ascFacilityId) {
+    console.error('ASC_FACILITY_ID is required when ASC_WEEKDAYS restricts days');
+    process.exit(1);
+  }
+
   const required = ['email', 'password', 'scheduleId', 'facilityId', 'countryCode'];
   const missing = required.filter(key => !config[key]);
 

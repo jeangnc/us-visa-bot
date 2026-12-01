@@ -21,6 +21,21 @@ const basicConfig = {
 };
 const headers = { Cookie: '_yatri_session=fake-session' };
 
+function fixtureSlot(text) {
+  if (!text) return null;
+  const match = text.match(/(\d{1,2} [A-Za-z]+, \d{4}), (\d{2}:\d{2})/);
+  if (!match) throw new Error('Invalid appointment test fixture');
+  return {
+    date: new Date(`${match[1]} 00:00:00 GMT`).toISOString().slice(0, 10),
+    time: match[2],
+    text
+  };
+}
+
+function fixtureAppointment(consulate, asc = null) {
+  return consulate ? { consulate: fixtureSlot(consulate), asc } : null;
+}
+
 beforeEach(t => {
   t.mock.method(console, 'log', () => {});
 });
@@ -33,14 +48,23 @@ function makeBot({ dates = [], ascDates = ['2026-10-27'], previousAppointment = 
   const bot = new Bot({ ...config, ...overrides });
   const booked = [];
   const left = attempts.map(attemptState);
+  const previousAsc = bot.config.ascFacilityId
+    ? fixtureSlot('ASC Appointment: 28 February, 2027, 07:15 Sao Paulo')
+    : null;
   bot.client = {
     checkAvailableDate: async (h, s, facilityId) => (facilityId === config.ascFacilityId ? ascDates : dates),
     checkAvailableTime: async () => '08:30',
     remainingAttempts: async () => left.shift(),
     currentAppointment: async () => {
-      if (booked.length === 0) return previousAppointment;
+      if (booked.length === 0) return fixtureAppointment(previousAppointment, previousAsc);
       if (appointment instanceof Error) throw appointment;
-      return appointment;
+      const selectedAsc = booked.at(-1)[5];
+      const asc = appointment === previousAppointment ? previousAsc : selectedAsc && {
+        date: selectedAsc.date,
+        time: selectedAsc.time,
+        text: `ASC Appointment (fixture): ${selectedAsc.date} ${selectedAsc.time}`
+      };
+      return fixtureAppointment(appointment, asc || null);
     },
     book: async (...args) => { booked.push(args); return true; }
   };
@@ -109,6 +133,8 @@ function runCommand(script, cwd, env = {}) {
     import { Response } from ${JSON.stringify(import.meta.resolve('node-fetch'))};
     import nock from ${JSON.stringify(import.meta.resolve('nock'))};
     nock.disableNetConnect();
+    const fixtureSlot = ${fixtureSlot.toString()};
+    const fixtureAppointment = ${fixtureAppointment.toString()};
     ${script}
   `], {
     cwd,
@@ -252,7 +278,7 @@ for (const failure of ['post', 'response']) {
       VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
       VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
       VisaHttpClient.prototype.currentAppointment = async () => {
-        if (posts === 0) return 'Consular Appointment: 4 March, 2036, 07:30';
+        if (posts === 0) return fixtureAppointment('Consular Appointment: 4 March, 2036, 07:30');
         console.log('unexpected confirmation');
         process.exit(0);
       };
@@ -393,7 +419,7 @@ test('submits the selected date, time, facility, and session exactly once', asyn
   t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
   const attempts = [3, 2];
   t.mock.method(bot.client, 'remainingAttempts', async () => attemptState(attempts.shift()));
-  t.mock.method(bot.client, 'currentAppointment', async () => 'Consular Appointment: 1 June, 2030, 09:00');
+  t.mock.method(bot.client, 'currentAppointment', async () => fixtureAppointment('Consular Appointment: 1 June, 2030, 09:00'));
   const book = t.mock.method(bot.client, 'book', async () => true);
 
   assert.equal(await bot.bookAppointment(headers, '2030-06-01'), true);
@@ -404,7 +430,7 @@ test('submits the selected date, time, facility, and session exactly once', asyn
 test('does not report booking success when the client rejects the submission', async t => {
   const bot = new Bot(basicConfig);
   t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
-  t.mock.method(bot.client, 'currentAppointment', async () => UNCHANGED);
+  t.mock.method(bot.client, 'currentAppointment', async () => fixtureAppointment(UNCHANGED));
   t.mock.method(bot.client, 'remainingAttempts', async () => attemptState(3));
   t.mock.method(bot.client, 'book', async () => {
     throw new Error('Booking request failed');
@@ -517,9 +543,9 @@ test('owner review: saving diagnostics cannot prevent confirmation of an accepte
     VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
     VisaHttpClient.prototype.currentAppointment = async () => {
       console.log('confirmation read');
-      return posts
+      return fixtureAppointment(posts
         ? 'Consular Appointment: 10 November, 2035, 08:30'
-        : 'Consular Appointment: 4 March, 2036, 07:30';
+        : 'Consular Appointment: 4 March, 2036, 07:30');
     };
     VisaHttpClient.prototype._anonymousRequest = async () => new Response(
       ${JSON.stringify(FORM)},
@@ -583,7 +609,7 @@ test('owner review: booking backoff survives a retry and re-login', () => {
     };
     VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
     VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
-    VisaHttpClient.prototype.currentAppointment = async () => 'Consular Appointment: 4 March, 2036, 07:30';
+    VisaHttpClient.prototype.currentAppointment = async () => fixtureAppointment('Consular Appointment: 4 March, 2036, 07:30');
     VisaHttpClient.prototype.book = async () => {
       console.log('POST');
       return true;
@@ -658,7 +684,7 @@ test('owner review: unreadable post-booking state stays fatal even when saving d
     VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
     VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
     VisaHttpClient.prototype.currentAppointment = async () =>
-      posts ? '' : 'Consular Appointment: 4 March, 2036, 07:30';
+      fixtureAppointment(posts ? '' : 'Consular Appointment: 4 March, 2036, 07:30');
     VisaHttpClient.prototype._anonymousRequest = async () => new Response(
       ${JSON.stringify(FORM)},
       { headers: { 'set-cookie': '_yatri_session=fake; path=/' } }
@@ -690,6 +716,13 @@ test('weekday review: parses optional, case-insensitive weekday lists', t => {
     assert.throws(() => parseWeekdays(value, 'CONSULATE_WEEKDAYS'), /exit 1/);
     assert.match(error.mock.calls.at(-1).arguments[0], /CONSULATE_WEEKDAYS must be/);
   }
+});
+
+test('weekday review: Sunday is a real restriction rather than an unrestricted zero value', async () => {
+  const { bot } = makeBot({ dates: ['2027-01-04', '2027-01-03'], overrides: { consulateWeekdays: [0] } });
+  assert.equal(await bot.checkAvailableDate({}, '2027-03-04'), '2027-01-03');
+  bot.client.checkAvailableDate = async () => ['2027-01-04'];
+  assert.equal(await bot.checkAvailableDate({}, '2027-03-04'), null);
 });
 
 test('weekday review: chooses the earliest allowed interview weekday', async () => {
@@ -802,3 +835,16 @@ for (const timezone of ['America/Sao_Paulo', 'Pacific/Kiritimati']) {
     assert.match(result.stdout, /selected 2027-01-04/);
   });
 }
+
+test('weekday review: restricted ASC weekdays require an ASC facility before login', () => {
+  const result = runCommand(`
+    Bot.prototype.initialize = async () => {
+      console.log('unexpected login');
+      process.exit(0);
+    };
+    await botCommand({ current: '2036-03-04' });
+  `, undefined, { ASC_WEEKDAYS: 'mon', ASC_FACILITY_ID: '' });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stderr, /ASC_FACILITY_ID is required/);
+  assert.doesNotMatch(result.stdout, /unexpected login/);
+});

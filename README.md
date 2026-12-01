@@ -69,7 +69,7 @@ See [.env.example](.env.example) for a commented template.
 | `ASC_FACILITY_ID` | Your ASC (biometrics, "CASV" in Brazil) facility ID | Optional. **Required in countries with a separate ASC appointment** (e.g. Brazil, Mexico, Colombia): without it the site drops your existing ASC appointment. See [Finding Your Facility IDs](#finding-your-facility-ids) |
 | `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
 | `CONSULATE_WEEKDAYS` | Allowed interview weekdays | Optional: comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all` (default). Example: `mon,wed` |
-| `ASC_WEEKDAYS` | Allowed ASC weekdays | Optional, same format as `CONSULATE_WEEKDAYS`; independent of the interview restriction |
+| `ASC_WEEKDAYS` | Allowed ASC weekdays | Optional, same format as `CONSULATE_WEEKDAYS`; independent of the interview restriction. A restricted list requires `ASC_FACILITY_ID` |
 | `REFRESH_DELAY` | Seconds between checks | Optional, defaults to 3 seconds. Short delays get the account soft-banned sooner, see [Rate Limiting](#rate-limiting-soft-ban) |
 
 ### Finding Your Facility IDs
@@ -139,7 +139,7 @@ Current (`-c`), minimum (`-m`), and maximum dates must be real `YYYY-MM-DD` cale
 Enable **`--month-step-down`** separately to require at least one calendar month of improvement before the first booking and after every confirmed booking. It keeps the same day in the previous month, clamped to that month's last day: March 1 becomes February 1, March 31 becomes February 28 (29 in a leap year), and November 20 becomes October 20. When combined with `--max`, the earlier ceiling wins. The effective ceiling survives retry/re-login restarts.
 
 Before any real POST, the bot must be able to read the existing appointment so it can compare the outcome. After submission:
-- A matching new appointment date confirms success.
+- The actual consulate date and time must match the selected slot. When ASC is configured, its date and time must also match; a date-only or consulate-only match cannot confirm a paired booking.
 - If the appointment is exactly unchanged and the remaining-attempt count is unchanged, monitoring continues, but another booking POST waits **at least five minutes**. The same applies when both reads identify the recognized no-counter scheduling form. The POST backoff survives retry/re-login restarts; availability polling continues.
 - A missing or unreadable counter is **not** treated as an unlimited account. Only a complete recognized appointment form with no remaining-attempt warning establishes the no-counter flow.
 - An unreadable or unexpected appointment, changed limit state, failed POST, or unreadable POST response stops the bot when the outcome is uncertain. Check the site before restarting.
@@ -147,11 +147,17 @@ Before any real POST, the bot must be able to read the existing appointment so i
 
 ### Confirmation layout support
 
-The confirmation flow currently expects the English group-page link (`a[href*="/groups/"]`) and appointment element (`.consular-appt`). Live evidence so far is limited to the Brazilian group layout described in the PR; offline fixtures do **not** establish support for other countries or account layouts. If the existing appointment cannot be read, the bot stops **before** submitting a booking. Do not remove that guard or guess a successful outcome when markup is missing. Other layouts need sanitized representative HTML and regression tests before claiming support.
+The confirmation flow expects the English group-page link (`a[href*="/groups/"]`), `.consular-appt`, and, for configured ASC bookings, `.asc-appt`. Dates must use full English month names and 24-hour times. Both the selected consulate and configured ASC date/time are checked; conflicting appointment cards and unsuccessful HTTP responses cannot establish confirmation.
+
+The ASC selector is also used by this [independent public implementation](https://github.com/Narias1999/visabot/blob/7d9e8c8c9501729a74949664b0964ddf0ff73fe8/src/getCurrentAppointmentDate.js). That corroborates the selector, not current live compatibility. Live evidence so far is limited to the Brazilian group layout described in the PR; offline fixtures do **not** establish support for other countries or account layouts.
+
+If either required existing slot is missing or unreadable, the bot stops **before** submitting a paired booking. This conservative flow does not automate recovery of an already-missing ASC appointment without representative evidence of that account flow. Do not remove the guard or guess success when markup is missing. Other layouts need sanitized representative HTML and regression tests before claiming support.
 
 ### Allowed weekdays
 
 `CONSULATE_WEEKDAYS` and `ASC_WEEKDAYS` accept English three-letter weekday names separated by commas. Case and surrounding spaces are ignored. Unset, empty, or `all` means unrestricted; invalid names, empty list items, and mixing `all` with a list stop the bot before login.
+
+If `ASC_WEEKDAYS` is restricted, `ASC_FACILITY_ID` is required. The bot must not silently ignore an ASC weekday restriction because its facility was omitted.
 
 The interview must satisfy both its weekday restriction and all current/minimum/maximum/month-step-down boundaries. The interview weekday is rechecked before time lookups or a booking POST.
 
