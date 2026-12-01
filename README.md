@@ -17,7 +17,7 @@ The bot logs into your account on https://ais.usvisa-info.com/ and checks for av
 
 ## Prerequisites
 
-- Node.js 16+ 
+- Node.js 22.20+ (CI tests the maintained Node.js 22, 24, and 26 LTS lines)
 - A valid US visa interview appointment
 - Access to https://ais.usvisa-info.com/
 
@@ -130,7 +130,8 @@ The bot will:
 1. Fork the repository
 2. Create a feature branch
 3. Make your changes
-4. Submit a pull request
+4. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md)
+5. Submit a pull request
 
 ## License
 

@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import nock from 'nock';
+import { VisaHttpClient } from '../src/lib/client.js';
+
+const origin = 'https://ais.usvisa-info.com';
+const prefix = '/en-test/niv';
+const headers = { Cookie: '_yatri_session=fake-session' };
+let client;
+
+beforeEach(t => {
+  client = new VisaHttpClient('test', 'ci@example.invalid', 'fake-password');
+  t.mock.method(console, 'log', () => {});
+});
+
+test('login sends the CSRF token and anonymous cookie, then retains the authenticated session', async () => {
+  nock(origin)
+    .get(`${prefix}/users/sign_in`)
+    .reply(200, '<meta name="csrf-token" content="fake-csrf-token">', {
+      'Set-Cookie': '_yatri_session=anonymous-session; Path=/; HttpOnly'
+    })
+    .post(`${prefix}/users/sign_in`, {
+      utf8: '\u2713',
+      'user[email]': 'ci@example.invalid',
+      'user[password]': 'fake-password',
+      policy_confirmed: '1',
+      commit: 'Sign In'
+    })
+    .matchHeader('Cookie', '_yatri_session=anonymous-session')
+    .matchHeader('X-CSRF-Token', 'fake-csrf-token')
+    .reply(200, '', {
+      'Set-Cookie': '_yatri_session=authenticated-session; Path=/; HttpOnly'
+    });
+
+  const session = await client.login();
+
+  assert.equal(session.Cookie, '_yatri_session=authenticated-session');
+  assert.equal(session['X-CSRF-Token'], 'fake-csrf-token');
+});
+
+test('queries availability for the configured schedule and facility using the session', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment/days/456.json`)
+    .query({ 'appointments[expedite]': 'false' })
+    .matchHeader('Cookie', headers.Cookie)
+    .matchHeader('Accept', 'application/json')
+    .reply(200, [{ date: '2030-06-15' }, { date: '2030-06-01' }]);
+
+  assert.deepEqual(await client.checkAvailableDate(headers, '123', '456'), ['2030-06-15', '2030-06-01']);
+});
+
+for (const [description, response, expected] of [
+  ['prefers business times', { business_times: ['09:00', '10:00'], available_times: ['11:00'] }, '09:00'],
+  ['falls back to available times', { business_times: [], available_times: ['11:00'] }, '11:00'],
+  ['handles no available times', { business_times: [], available_times: [] }, undefined]
+]) {
+  test(`time selection ${description}`, async () => {
+    nock(origin)
+      .get(`${prefix}/schedule/123/appointment/times/456.json`)
+      .query({ date: '2030-06-01', 'appointments[expedite]': 'false' })
+      .reply(200, response);
+
+    assert.equal(await client.checkAvailableTime(headers, '123', '456', '2030-06-01'), expected);
+  });
+}
+
+test('booking refreshes CSRF/session headers and posts the exact appointment fields', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment`)
+    .matchHeader('Cookie', headers.Cookie)
+    .reply(200, '<meta name="csrf-token" content="booking-csrf-token">', {
+      'Set-Cookie': '_yatri_session=booking-session; Path=/; HttpOnly'
+    })
+    .post(`${prefix}/schedule/123/appointment`, {
+      utf8: '\u2713',
+      authenticity_token: 'booking-csrf-token',
+      confirmed_limit_message: '1',
+      use_consulate_appointment_capacity: 'true',
+      'appointments[consulate_appointment][facility_id]': '456',
+      'appointments[consulate_appointment][date]': '2030-06-01',
+      'appointments[consulate_appointment][time]': '09:00',
+      'appointments[asc_appointment][facility_id]': '',
+      'appointments[asc_appointment][date]': '',
+      'appointments[asc_appointment][time]': ''
+    })
+    .matchHeader('Cookie', '_yatri_session=booking-session')
+    .matchHeader('X-CSRF-Token', 'booking-csrf-token')
+    .reply(302, '', { Location: `${prefix}/schedule/123/continue_actions` })
+    .get(`${prefix}/schedule/123/continue_actions`)
+    .reply(200, 'Appointment page');
+
+  const response = await client.book(headers, '123', '456', '2030-06-01', '09:00');
+
+  assert.equal(response.status, 200);
+});
+
+test('surfaces appointment API errors instead of treating them as empty availability', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment/days/456.json`)
+    .query(true)
+    .reply(200, { error: 'Session expired' });
+
+  await assert.rejects(client.checkAvailableDate(headers, '123', '456'), /Session expired/);
+});
+
+test('surfaces network failures instead of returning an available appointment', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment/days/456.json`)
+    .query(true)
+    .replyWithError(Object.assign(new Error('Connection reset'), { code: 'ECONNRESET' }));
+
+  await assert.rejects(client.checkAvailableDate(headers, '123', '456'), /Connection reset/);
+});
+
+test('the test harness blocks unmocked HTTP requests', async () => {
+  await assert.rejects(
+    client.checkAvailableDate(headers, 'unmocked', 'unmocked'),
+    /Disallowed net connect/
+  );
+});
