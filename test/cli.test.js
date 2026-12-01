@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+const entryPath = fileURLToPath(new URL('../src/index.js', import.meta.url));
+const configUrl = new URL('../src/lib/config.js', import.meta.url);
+const emptyConfig = {
+  EMAIL: '',
+  PASSWORD: '',
+  SCHEDULE_ID: '',
+  FACILITY_ID: '',
+  COUNTRY_CODE: '',
+  REFRESH_DELAY: ''
+};
+
+function runNode(args, env = {}) {
+  const result = spawnSync(process.execPath, args, {
+    encoding: 'utf8',
+    env: { ...process.env, ...emptyConfig, ...env },
+    timeout: 15000
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+for (const args of [[], ['bot']]) {
+  test(`CLI help works without credentials (${args[0] || 'default command'})`, () => {
+    const result = runNode([entryPath, ...args, '--help']);
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /--current/);
+    assert.match(result.stdout, /--dry-run/);
+  });
+
+  test(`CLI rejects a missing current date (${args[0] || 'default command'})`, () => {
+    const result = runNode([entryPath, ...args]);
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /required option.*--current/);
+  });
+}
+
+test('CLI stops before starting the bot when required configuration is missing', () => {
+  const result = runNode([entryPath, '--current', '2030-07-01']);
+
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Missing required environment variables/);
+  assert.doesNotMatch(result.stdout, /Logging in/);
+});
+
+for (const refreshDelay of ['', '10']) {
+  test(`configuration loads explicit values with ${refreshDelay ? 'a custom' : 'the default'} refresh delay`, () => {
+    const result = runNode([
+      '--input-type=module',
+      '--eval',
+      `import { getConfig } from ${JSON.stringify(configUrl.href)}; console.log(JSON.stringify(getConfig()));`
+    ], {
+      EMAIL: 'ci@example.invalid',
+      PASSWORD: 'fake-password',
+      SCHEDULE_ID: '123',
+      FACILITY_ID: '456',
+      COUNTRY_CODE: 'test',
+      REFRESH_DELAY: refreshDelay
+    });
+
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), {
+      email: 'ci@example.invalid',
+      password: 'fake-password',
+      scheduleId: '123',
+      facilityId: '456',
+      countryCode: 'test',
+      refreshDelay: refreshDelay ? 10 : 3
+    });
+  });
+}

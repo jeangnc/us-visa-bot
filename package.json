@@ -6,8 +6,9 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "lint": "echo \"No linter configured\"",
+    "test": "node --import ./test/setup.js --test --test-timeout=30000 \"test/*.test.js\"",
+    "test:ci": "node --import ./test/setup.js --test --test-timeout=30000 --experimental-test-coverage \"test/*.test.js\"",
+    "lint": "eslint . --max-warnings=0",
     "dev": "node src/index.js"
   },
   "author": "Jean Carlos Gonçalves",
@@ -17,5 +18,11 @@
     "commander": "^14.0.0",
     "dotenv": "^16.4.7",
     "node-fetch": "^3.3.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.15.0",
+    "globals": "^17.14.0",
+    "nock": "^15.0.6"
   }
 }
