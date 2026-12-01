@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
@@ -11,6 +11,18 @@ import { VisaHttpClient } from '../src/lib/client.js';
 const config = { scheduleId: '1', facilityId: '56', ascFacilityId: '60', countryCode: 'br' };
 const APPLIED = 'Consular Appointment: 10 November, 2026, 08:30 São Paulo - SP local time';
 const UNCHANGED = 'Consular Appointment: 4 March, 2027, 07:30 São Paulo - SP local time';
+const basicConfig = {
+  countryCode: 'test',
+  email: 'ci@example.invalid',
+  password: 'fake-password',
+  scheduleId: '123',
+  facilityId: '456'
+};
+const headers = { Cookie: '_yatri_session=fake-session' };
+
+beforeEach(t => {
+  t.mock.method(console, 'log', () => {});
+});
 
 function makeBot({ dates = [], ascDates = ['2026-10-27'], appointment = APPLIED, attempts = [3, 2], overrides = {} } = {}) {
   const bot = new Bot({ ...config, ...overrides });
@@ -89,6 +101,8 @@ function runCommand(script, cwd) {
     import { Bot } from ${JSON.stringify(new URL('../src/lib/bot.js', import.meta.url).href)};
     import { VisaHttpClient } from ${JSON.stringify(new URL('../src/lib/client.js', import.meta.url).href)};
     import { Response } from ${JSON.stringify(import.meta.resolve('node-fetch'))};
+    import nock from ${JSON.stringify(import.meta.resolve('nock'))};
+    nock.disableNetConnect();
     ${script}
   `], {
     cwd,
@@ -296,4 +310,95 @@ test('never posts when the reschedule form is not reached', async () => {
   const ok = await client.book({}, '9', '56', '2026-11-10', '08:30', { facilityId: '60', date: '2026-10-27', time: '07:15' });
   assert.equal(ok, false);
   assert.equal(calls.post, null);
+});
+
+test('initialization returns the authenticated session', async t => {
+  const bot = new Bot(basicConfig);
+  const login = t.mock.method(bot.client, 'login', async () => headers);
+
+  assert.deepEqual(await bot.initialize(), headers);
+  assert.equal(login.mock.callCount(), 1);
+});
+
+test('selects the earliest date within the minimum and current appointment boundaries', async t => {
+  const bot = new Bot(basicConfig);
+  const checkDates = t.mock.method(bot.client, 'checkAvailableDate', async () => [
+    '2030-06-15', '2030-05-01', '2030-06-01', '2030-07-01', '2030-08-01'
+  ]);
+
+  assert.equal(await bot.checkAvailableDate(headers, '2030-07-01', '2030-06-01'), '2030-06-01');
+  assert.deepEqual(checkDates.mock.calls[0].arguments, [headers, '123', '456']);
+});
+
+test('selects an earlier date without a minimum constraint', async t => {
+  const bot = new Bot(basicConfig);
+  t.mock.method(bot.client, 'checkAvailableDate', async () => ['2030-06-15', '2030-05-01']);
+
+  assert.equal(await bot.checkAvailableDate(headers, '2030-07-01'), '2030-05-01');
+});
+
+for (const [description, dates] of [
+  ['missing availability', null],
+  ['empty availability', []],
+  ['only the current or later dates', ['2030-07-01', '2030-08-01']],
+  ['only dates before the minimum', ['2030-05-31']]
+]) {
+  test(`does not select a date with ${description}`, async t => {
+    const bot = new Bot(basicConfig);
+    t.mock.method(bot.client, 'checkAvailableDate', async () => dates);
+
+    assert.equal(await bot.checkAvailableDate(headers, '2030-07-01', '2030-06-01'), null);
+  });
+}
+
+test('dry-run delegates with the simulation flag without reading the attempt counter', async t => {
+  const bot = new Bot(basicConfig, { dryRun: true });
+  const checkTime = t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
+  const book = t.mock.method(bot.client, 'book', async () => true);
+  const attempts = t.mock.method(bot.client, 'remainingAttempts', async () => {
+    assert.fail('Dry-run must not read the attempt counter');
+  });
+
+  assert.equal(await bot.bookAppointment(headers, '2030-06-01'), true);
+  assert.deepEqual(checkTime.mock.calls[0].arguments, [headers, '123', '456', '2030-06-01']);
+  assert.equal(book.mock.callCount(), 1);
+  assert.deepEqual(book.mock.calls[0].arguments, [headers, '123', '456', '2030-06-01', '09:00', null, true]);
+  assert.equal(attempts.mock.callCount(), 0);
+});
+
+for (const dryRun of [false, true]) {
+  test(`does not book when no time is available (dry-run: ${dryRun})`, async t => {
+    const bot = new Bot(basicConfig, { dryRun });
+    t.mock.method(bot.client, 'checkAvailableTime', async () => undefined);
+    const book = t.mock.method(bot.client, 'book', async () => {
+      assert.fail('An appointment without a time must not be submitted');
+    });
+
+    assert.equal(await bot.bookAppointment(headers, '2030-06-01'), false);
+    assert.equal(book.mock.callCount(), 0);
+  });
+}
+
+test('submits the selected date, time, facility, and session exactly once', async t => {
+  const bot = new Bot(basicConfig);
+  t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
+  const attempts = [3, 2];
+  t.mock.method(bot.client, 'remainingAttempts', async () => attempts.shift());
+  t.mock.method(bot.client, 'currentAppointment', async () => 'Consular Appointment: 1 June, 2030, 09:00');
+  const book = t.mock.method(bot.client, 'book', async () => true);
+
+  assert.equal(await bot.bookAppointment(headers, '2030-06-01'), true);
+  assert.equal(book.mock.callCount(), 1);
+  assert.deepEqual(book.mock.calls[0].arguments, [headers, '123', '456', '2030-06-01', '09:00', null, false]);
+});
+
+test('does not report booking success when the client rejects the submission', async t => {
+  const bot = new Bot(basicConfig);
+  t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
+  t.mock.method(bot.client, 'remainingAttempts', async () => 3);
+  t.mock.method(bot.client, 'book', async () => {
+    throw new Error('Booking request failed');
+  });
+
+  await assert.rejects(bot.bookAppointment(headers, '2030-06-01'), /Booking request failed/);
 });
