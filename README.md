@@ -64,7 +64,7 @@ See [.env.example](.env.example) for a commented template.
 | `SCHEDULE_ID` | Your appointment schedule ID | Found in URL when rescheduling: <br>`https://ais.usvisa-info.com/en-{COUNTRY_CODE}/niv/schedule/{SCHEDULE_ID}/continue_actions` |
 | `FACILITY_ID` | Your consulate facility ID | See [Finding Your Facility IDs](#finding-your-facility-ids) <br>Examples: Paris = `44`, Sao Paulo = `56` |
 | `ASC_FACILITY_ID` | Your ASC (biometrics, "CASV" in Brazil) facility ID | Optional. **Required in countries with a separate ASC appointment** (e.g. Brazil, Mexico, Colombia): without it the site drops your existing ASC appointment. See [Finding Your Facility IDs](#finding-your-facility-ids) |
-| `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional. See [Limited reschedule attempts](#limited-reschedule-attempts). The `--max` flag overrides it |
+| `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
 | `REFRESH_DELAY` | Seconds between checks | Optional, defaults to 3 seconds. Short delays get the account soft-banned sooner, see [Rate Limiting](#rate-limiting-soft-ban) |
 
 ### Finding Your Facility IDs
@@ -81,7 +81,7 @@ See [.env.example](.env.example) for a commented template.
 Run the bot with your current appointment date:
 
 ```bash
-npm start -- -c <current_date> [-t <target_date>] [-m <min_date>] [--max <max_date>] [--dry-run]
+npm start -- -c <current_date> [-t <target_date>] [-m <min_date>] [--max <max_date>] [--month-step-down] [--dry-run]
 ```
 
 ### Command Line Arguments
@@ -92,6 +92,7 @@ npm start -- -c <current_date> [-t <target_date>] [-m <min_date>] [--max <max_da
 | `-t` | `--target` | ❌ | Target date to stop at - exits successfully when reached |
 | `-m` | `--min` | ❌ | Minimum acceptable date - skips dates before this |
 | | `--max` | ❌ | Maximum acceptable date - skips dates after this (overrides `MAX_DATE`) |
+| | `--month-step-down` | ❌ | Require at least one calendar month of improvement, starting with the first booking |
 | | `--dry-run` | ❌ | Go through the whole booking flow but only log what would be submitted |
 
 ### Examples
@@ -109,8 +110,11 @@ npm start -- -c 2023-06-15 -m 2023-05-01
 # With both constraints - only book between May 1st and June 1st
 npm start -- -c 2023-06-15 -t 2023-06-01 -m 2023-05-01
 
-# Limited attempts - only spend one on a date until the end of May
+# Ceiling only - keep looking for any earlier date within May
 npm start -- -c 2023-08-15 --max 2023-05-31
+
+# Limited attempts - require a calendar month of improvement per booking
+npm start -- -c 2027-08-15 --max 2027-05-31 --month-step-down
 
 # Check your setup without booking anything
 npm start -- -c 2023-06-15 --dry-run
@@ -123,12 +127,22 @@ npm start -- --help
 
 Some countries limit how many times you can reschedule (e.g. Brazil and Canada allow 3). Without constraints the bot would spend an attempt on any earlier date, even one only a day earlier.
 
-With a max date (`MAX_DATE` or `--max`):
-- Invalid or nonexistent calendar dates are rejected before login.
-- Dates after the max date are ignored.
-- After each booking, the max date steps down to **the end of the previous month**, so another attempt is only spent to gain at least a whole month. Example: with `--max 2026-11-30`, booking Nov 20 makes only October count; booking in October makes September the limit, which is already in the past, so the bot stops.
-- The bot stops when the max date has passed, because nothing else can be found.
-- If the site does not confirm a submitted booking, the bot stops instead of retrying, so an unknown state never costs a second attempt. Errors during the POST, reading its response, or saving that response also stop the bot without an automatic retry. Check the site before restarting.
+Current (`-c`), minimum (`-m`), and maximum dates must be real `YYYY-MM-DD` calendar dates. Invalid input is rejected before login. The minimum and maximum are inclusive; a candidate must always be earlier than the current booking.
+
+`MAX_DATE` / `--max` is only a ceiling. It does not change after booking and does not enable monthly step-down, including on accounts without a reschedule limit. It expires after the maximum date ends in the computer's local timezone, not at UTC midnight.
+
+Enable **`--month-step-down`** separately to require at least one calendar month of improvement before the first booking and after every confirmed booking. It keeps the same day in the previous month, clamped to that month's last day: March 1 becomes February 1, March 31 becomes February 28 (29 in a leap year), and November 20 becomes October 20. When combined with `--max`, the earlier ceiling wins. The effective ceiling survives retry/re-login restarts.
+
+Before any real POST, the bot must be able to read the existing appointment so it can compare the outcome. After submission:
+- A matching new appointment date confirms success.
+- If the appointment is exactly unchanged and the remaining-attempt count is unchanged, monitoring continues, but another booking POST waits **at least five minutes**. The same applies when both reads identify the recognized no-counter scheduling form. The POST backoff survives retry/re-login restarts; availability polling continues.
+- A missing or unreadable counter is **not** treated as an unlimited account. Only a complete recognized appointment form with no remaining-attempt warning establishes the no-counter flow.
+- An unreadable or unexpected appointment, changed limit state, failed POST, or unreadable POST response stops the bot when the outcome is uncertain. Check the site before restarting.
+- Failure to save the diagnostic HTML is logged, but verification still runs. A local file error alone cannot turn a confirmed booking into a retry.
+
+### Confirmation layout support
+
+The confirmation flow currently expects the English group-page link (`a[href*="/groups/"]`) and appointment element (`.consular-appt`). Live evidence so far is limited to the Brazilian group layout described in the PR; offline fixtures do **not** establish support for other countries or account layouts. If the existing appointment cannot be read, the bot stops **before** submitting a booking. Do not remove that guard or guess a successful outcome when markup is missing. Other layouts need sanitized representative HTML and regression tests before claiming support.
 
 ## Rate Limiting (Soft Ban)
 
@@ -169,7 +183,6 @@ The bot will:
 [2023-07-16T10:30:06.000Z] booking 2023-07-15 09:00 + ASC 2023-07-10 08:30
 [2023-07-16T10:30:07.000Z] group schedule, selecting applicants: 111, 222
 [2023-07-16T10:30:08.000Z] booked 2023-07-15 09:00 + ASC 2023-07-10 08:30
-[2023-07-16T10:30:08.000Z] Rescheduled to 2023-07-15. From now on only dates up to 2023-06-30 count.
 [2023-07-16T10:30:08.000Z] Target date reached! Successfully booked appointment on 2023-07-15
 ```
 
@@ -179,6 +192,7 @@ The bot will:
 - ✅ **Respects constraints** - Won't book outside your specified date range
 - ✅ **Keeps your ASC appointment** - Never submits without an ASC slot when `ASC_FACILITY_ID` is set
 - ✅ **Verified bookings** - Stops if the site does not confirm a booking, instead of retrying blindly
+- ✅ **POST backoff** - Proven unchanged rejections wait at least five minutes before another booking submission
 - ✅ **Graceful exit** - Stops automatically when target is reached
 - ✅ **Error recovery** - Automatically retries on network errors
 - ✅ **Secure credentials** - Uses environment variables for sensitive data
@@ -189,7 +203,7 @@ The bot will:
 npm test
 ```
 
-The tests run offline against a stubbed client.
+The tests run offline against stubbed clients and HTTP fixtures, with unmocked requests blocked. Date/time boundary tests use controlled clocks and timezones; no real appointments or credentials are needed.
 
 ## Contributing
 

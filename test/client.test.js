@@ -147,3 +147,54 @@ test('the test harness blocks unmocked HTTP requests', async () => {
     /Disallowed net connect/
   );
 });
+
+test('owner review: no-limit pages and unreadable counters have different states', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment`)
+    .reply(200, appointmentForm, { 'Set-Cookie': '_yatri_session=valid; Path=/' })
+    .get(`${prefix}/schedule/123/appointment`)
+    .reply(200, '<form id="sign-in-form">Sign in</form>', { 'Set-Cookie': '_yatri_session=expired; Path=/' });
+
+  const withoutLimit = await client.remainingAttempts(headers, '123');
+  const unreadable = await client.remainingAttempts(headers, '123');
+  assert.deepEqual(withoutLimit, { kind: 'unlimited' });
+  assert.deepEqual(unreadable, { kind: 'unknown' });
+});
+
+test('owner review: an HTTP error never establishes a no-limit account', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment`)
+    .reply(503, appointmentForm, { 'Set-Cookie': '_yatri_session=error; Path=/' });
+  assert.deepEqual(await client.remainingAttempts(headers, '123'), { kind: 'unknown' });
+});
+
+for (const [body, expected] of [
+  ['You have 3 remaining attempts', { kind: 'limited', remaining: 3 }],
+  ['You have 0 remaining attempts', { kind: 'limited', remaining: 0 }],
+  [appointmentForm + '<p>You have unknown remaining attempts</p>', { kind: 'unknown' }],
+  ['<form id="appointment-form"><select id="appointments_consulate_appointment_facility_id"></select></form>', { kind: 'unknown' }]
+]) {
+  test(`owner review: recognizes attempt state ${JSON.stringify(expected)} without guessing`, async () => {
+    nock(origin)
+      .get(`${prefix}/schedule/123/appointment`)
+      .reply(200, body, { 'Set-Cookie': '_yatri_session=state; Path=/' });
+    assert.deepEqual(await client.remainingAttempts(headers, '123'), expected);
+  });
+}
+
+for (const missing of ['group link', 'appointment element']) {
+  test(`owner review: a missing ${missing} cannot confirm an appointment`, async () => {
+    const scope = nock(origin)
+      .get(`${prefix}/schedule/123/continue_actions`)
+      .reply(200, missing === 'group link' ? '<p>Actions</p>' : '<a href="/en-test/niv/groups/1">Group</a>', {
+        'Set-Cookie': '_yatri_session=actions; Path=/'
+      });
+    if (missing === 'appointment element') {
+      scope.get(`${prefix}/groups/1`).reply(200, '<p>No matching appointment element</p>', {
+        'Set-Cookie': '_yatri_session=group; Path=/'
+      });
+    }
+
+    assert.equal(await client.currentAppointment(headers, '123'), '');
+  });
+}

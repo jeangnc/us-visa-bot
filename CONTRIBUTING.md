@@ -1,5 +1,28 @@
 # Contributing
 
+## Booking business rules and review checklist
+
+These are behavior requirements for contributors and human/AI reviewers, not optional refactoring preferences:
+
+1. Validate real, zero-padded `YYYY-MM-DD` current, minimum, and maximum dates before login. `NaN` or JavaScript date normalization must never disable a boundary. A candidate is strictly before the current booking, at or after the minimum, and at or before the maximum.
+2. `--max` / `MAX_DATE` is only a ceiling and stays unchanged after success. Monthly improvement is a separate `--month-step-down` opt-in, applied before the first booking and after each confirmed booking. Subtract a calendar month and clamp the day: March 1 -> February 1; March 31 -> February 28/29. The stricter explicit ceiling wins.
+3. Expire the maximum after that date ends in the computer's local calendar, not UTC. Cover the UTC-3 evening and the following local midnight with a controlled clock.
+4. Read the existing appointment before any booking POST. Missing confirmation markup must prevent submission, not be discovered after spending an attempt.
+5. Confirm success against the site's actual appointment. A safe rejection requires the full appointment to remain unchanged plus either the same explicit remaining-attempt count or the recognized no-counter flow before and after submission.
+6. Keep limited, unlimited/no-counter, and unreadable states distinct. Only a complete recognized appointment form without a remaining-attempt warning establishes the no-counter flow. Login pages, partial forms, malformed warnings, and unknown layouts remain unreadable.
+7. After a proven unchanged rejection, enforce at least five minutes between booking POSTs. Availability may still be polled. Preserve this backoff and the effective date ceiling across retry/re-login restarts.
+8. A failed POST or unreadable response is an uncertain outcome and must not trigger an automatic POST retry. Failure to save the diagnostic file is different: log it and continue verification. If verification is unreadable, stop.
+9. Keep consulate and configured ASC appointments together. Missing ASC availability must not produce a partial submission; try the remaining returned ASC days before giving up.
+10. Tests must be offline and contain no real account data. Synthetic HTML proves parser behavior, not live support in another country. Do not add a guessed fallback that interprets missing selectors as success.
+
+Every booking/date/retry change should preserve these invariants and add a focused regression for the specific failure being changed. For the owner-review cases, run:
+
+```bash
+node --import ./test/setup.js --test --test-timeout=30000 --test-name-pattern="owner review:" "test/*.test.js"
+```
+
+Also run the full relevant suites and lint before pushing. For new confirmation layouts, require sanitized representative HTML, a positive parsing test, and a missing-markup negative test. Never validate a change by making a real booking.
+
 ## Automated checks
 
 [CI](.github/workflows/CI.yml) runs **only after manual authorization** by someone with write, maintain, or admin access. Pushes, PR updates, leaving Draft, and Dependabot updates do not start CI. There are no scheduled runs.

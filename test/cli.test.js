@@ -33,6 +33,7 @@ for (const args of [[], ['bot']]) {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /--current/);
     assert.match(result.stdout, /--dry-run/);
+    assert.match(result.stdout, /--month-step-down/);
   });
 
   test(`CLI rejects a missing current date (${args[0] || 'default command'})`, () => {

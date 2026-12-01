@@ -24,15 +24,20 @@ beforeEach(t => {
   t.mock.method(console, 'log', () => {});
 });
 
-function makeBot({ dates = [], ascDates = ['2026-10-27'], appointment = APPLIED, attempts = [3, 2], overrides = {} } = {}) {
+const attemptState = value => value === null
+  ? { kind: 'unknown' }
+  : value === Infinity ? { kind: 'unlimited' } : { kind: 'limited', remaining: value };
+
+function makeBot({ dates = [], ascDates = ['2026-10-27'], previousAppointment = UNCHANGED, appointment = APPLIED, attempts = [3, 2], overrides = {} } = {}) {
   const bot = new Bot({ ...config, ...overrides });
   const booked = [];
-  const left = [...attempts];
+  const left = attempts.map(attemptState);
   bot.client = {
     checkAvailableDate: async (h, s, facilityId) => (facilityId === config.ascFacilityId ? ascDates : dates),
     checkAvailableTime: async () => '08:30',
     remainingAttempts: async () => left.shift(),
     currentAppointment: async () => {
+      if (booked.length === 0) return previousAppointment;
       if (appointment instanceof Error) throw appointment;
       return appointment;
     },
@@ -43,10 +48,10 @@ function makeBot({ dates = [], ascDates = ['2026-10-27'], appointment = APPLIED,
 
 const stubExit = (t) => t.mock.method(process, 'exit', (code) => { throw new Error(`exit ${code}`); });
 
-test('ceiling steps down to the end of the previous month', () => {
-  assert.equal(nextMaxDate('2026-11-10'), '2026-10-31');
-  assert.equal(nextMaxDate('2026-10-28'), '2026-09-30');
-  assert.equal(nextMaxDate('2027-01-15'), '2026-12-31');
+test('ceiling steps down by one calendar month', () => {
+  assert.equal(nextMaxDate('2026-11-10'), '2026-10-10');
+  assert.equal(nextMaxDate('2026-10-28'), '2026-09-28');
+  assert.equal(nextMaxDate('2027-01-15'), '2026-12-15');
 });
 
 test('picks the earliest date that is before current and within the ceiling', async () => {
@@ -95,7 +100,7 @@ test('accepts a real leap day as the max date', async () => {
   assert.equal(await bot.checkAvailableDate({}, '2028-03-04', undefined, '2028-02-29'), '2028-02-29');
 });
 
-function runCommand(script, cwd) {
+function runCommand(script, cwd, env = {}) {
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { botCommand } from ${JSON.stringify(new URL('../src/commands/bot.js', import.meta.url).href)};
     import { Bot } from ${JSON.stringify(new URL('../src/lib/bot.js', import.meta.url).href)};
@@ -114,7 +119,8 @@ function runCommand(script, cwd) {
       SCHEDULE_ID: '1',
       FACILITY_ID: '56',
       ASC_FACILITY_ID: '',
-      MAX_DATE: ''
+      MAX_DATE: '',
+      ...env
     },
     encoding: 'utf8',
     timeout: 5000
@@ -171,7 +177,8 @@ test('books consulate and ASC together and confirms on the group page', async ()
 
 test('does not mistake 14 March for 4 March', async (t) => {
   stubExit(t);
-  const { bot } = makeBot({ appointment: 'Consular Appointment: 14 March, 2027, 07:30', attempts: [3, 3] });
+  const unchanged = 'Consular Appointment: 14 March, 2027, 07:30';
+  const { bot } = makeBot({ previousAppointment: unchanged, appointment: unchanged, attempts: [3, 3] });
   assert.equal(await bot.bookAppointment({}, '2027-03-04'), false);
 });
 
@@ -227,11 +234,9 @@ async function temporaryDirectory(t) {
   return directory;
 }
 
-for (const failure of ['post', 'response', 'save']) {
+for (const failure of ['post', 'response']) {
   test(`stops without retrying when ${failure} fails after starting the booking POST`, async (t) => {
     const directory = await temporaryDirectory(t);
-    if (failure === 'save') await mkdir(join(directory, 'last-booking-response.html'));
-
     const result = runCommand(`
       let posts = 0;
       // Make any unsafe retry observable without waiting for the cooldown.
@@ -242,8 +247,9 @@ for (const failure of ['post', 'response', 'save']) {
       };
       VisaHttpClient.prototype.checkAvailableDate = async () => [posts ? '2035-11-09' : '2035-11-10'];
       VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
-      VisaHttpClient.prototype.remainingAttempts = async () => 3;
+      VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
       VisaHttpClient.prototype.currentAppointment = async () => {
+        if (posts === 0) return 'Consular Appointment: 4 March, 2036, 07:30';
         console.log('unexpected confirmation');
         process.exit(0);
       };
@@ -383,7 +389,7 @@ test('submits the selected date, time, facility, and session exactly once', asyn
   const bot = new Bot(basicConfig);
   t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
   const attempts = [3, 2];
-  t.mock.method(bot.client, 'remainingAttempts', async () => attempts.shift());
+  t.mock.method(bot.client, 'remainingAttempts', async () => attemptState(attempts.shift()));
   t.mock.method(bot.client, 'currentAppointment', async () => 'Consular Appointment: 1 June, 2030, 09:00');
   const book = t.mock.method(bot.client, 'book', async () => true);
 
@@ -395,10 +401,275 @@ test('submits the selected date, time, facility, and session exactly once', asyn
 test('does not report booking success when the client rejects the submission', async t => {
   const bot = new Bot(basicConfig);
   t.mock.method(bot.client, 'checkAvailableTime', async () => '09:00');
-  t.mock.method(bot.client, 'remainingAttempts', async () => 3);
+  t.mock.method(bot.client, 'currentAppointment', async () => UNCHANGED);
+  t.mock.method(bot.client, 'remainingAttempts', async () => attemptState(3));
   t.mock.method(bot.client, 'book', async () => {
     throw new Error('Booking request failed');
   });
 
   await assert.rejects(bot.bookAppointment(headers, '2030-06-01'), /Booking request failed/);
+});
+
+test('owner review: invalid current dates cannot admit a later appointment', async () => {
+  for (const current of ['03/04/2027', '2027-03-4', '2027-02-29']) {
+    const { bot } = makeBot({ dates: ['2027-06-01'] });
+    await assert.rejects(bot.checkAvailableDate({}, current), /Current date must be a valid YYYY-MM-DD date/);
+  }
+});
+
+test('owner review: invalid minimum dates cannot silently remove the lower boundary', async () => {
+  const { bot } = makeBot({ dates: ['2026-01-01'] });
+  await assert.rejects(bot.checkAvailableDate({}, '2027-03-04', '2026-5-01'), /Minimum date must be a valid YYYY-MM-DD date/);
+});
+
+test('owner review: current and minimum dates are validated before login', () => {
+  for (const options of [
+    { current: '03/04/2027' },
+    { current: '2027-03-4' },
+    { current: '2027-03-04', min: '2026-5-01' }
+  ]) {
+    const result = runCommand(`
+      Bot.prototype.initialize = async () => {
+        console.log('unexpected login');
+        process.exit(0);
+      };
+      await botCommand(${JSON.stringify(options)});
+    `);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /date must be a valid YYYY-MM-DD date/);
+    assert.doesNotMatch(result.stdout, /unexpected login/);
+  }
+});
+
+test('owner review: monthly improvement subtracts a clamped calendar month', () => {
+  assert.equal(nextMaxDate('2027-03-01'), '2027-02-01');
+  assert.equal(nextMaxDate('2027-03-31'), '2027-02-28');
+  assert.equal(nextMaxDate('2028-03-31'), '2028-02-29');
+  assert.equal(nextMaxDate('2027-01-15'), '2026-12-15');
+});
+
+test('owner review: the maximum date remains valid until local midnight in Brazil', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-04-01T02:30:00Z') });
+    Bot.prototype.initialize = async () => ({});
+    Bot.prototype.checkAvailableDate = async () => {
+      console.log('availability checked');
+      process.exit(0);
+    };
+    await botCommand({ current: '2027-06-01', max: '2027-03-31' });
+  `, undefined, { TZ: 'America/Sao_Paulo' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /availability checked/);
+  assert.doesNotMatch(result.stdout, /has passed/);
+});
+
+test('owner review: max alone remains a ceiling after a successful booking', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-11-15T12:00:00Z') });
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    let checks = 0;
+    Bot.prototype.initialize = async () => ({});
+    Bot.prototype.checkAvailableDate = async (session, current, min, max) => {
+      checks++;
+      console.log('ceiling ' + max);
+      if (checks === 2) process.exit(0);
+      return '2035-11-20';
+    };
+    Bot.prototype.bookAppointment = async () => true;
+    await botCommand({ current: '2036-03-04', max: '2035-11-30' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/ceiling 2035-11-30/g) || []).length, 2, result.stdout + result.stderr);
+});
+
+test('owner review: a rejected slot is not immediately submitted again', async () => {
+  const { bot, booked } = makeBot({
+    appointment: UNCHANGED,
+    attempts: [3, 3, 3, 3],
+    overrides: { ascFacilityId: undefined }
+  });
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(booked.length, 1);
+});
+
+test('owner review: unreadable confirmation markup prevents a POST', async t => {
+  stubExit(t);
+  const { bot, booked } = makeBot({ previousAppointment: '' });
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /exit 1/);
+  assert.equal(booked.length, 0);
+});
+
+test('owner review: saving diagnostics cannot prevent confirmation of an accepted POST', async t => {
+  const directory = await temporaryDirectory(t);
+  await mkdir(join(directory, 'last-booking-response.html'));
+  const result = runCommand(`
+    let posts = 0;
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => ['2035-11-10'];
+    VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
+    VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
+    VisaHttpClient.prototype.currentAppointment = async () => {
+      console.log('confirmation read');
+      return posts
+        ? 'Consular Appointment: 10 November, 2035, 08:30'
+        : 'Consular Appointment: 4 March, 2036, 07:30';
+    };
+    VisaHttpClient.prototype._anonymousRequest = async () => new Response(
+      ${JSON.stringify(FORM)},
+      { headers: { 'set-cookie': '_yatri_session=fake; path=/' } }
+    );
+    VisaHttpClient.prototype._submitFormWithRedirect = async () => {
+      posts++;
+      console.log('POST ' + posts);
+      if (posts === 2) process.env.EMAIL = '';
+      return new Response('<p>Booking applied</p>');
+    };
+    await botCommand({ current: '2036-03-04', max: '2035-11-30', target: '2035-11-10' });
+  `, directory);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/^POST /gm) || []).length, 1, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/^confirmation read$/gm) || []).length, 2, result.stdout + result.stderr);
+  assert.match(result.stdout, /Target date reached/);
+});
+
+test('owner review: unlimited unchanged appointments keep monitoring', async () => {
+  const { bot, booked } = makeBot({ appointment: UNCHANGED, attempts: [Infinity, Infinity] });
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(booked.length, 1);
+});
+
+test('owner review: unexpected appointment changes never qualify for a safe retry', async t => {
+  stubExit(t);
+  const { bot } = makeBot({ appointment: 'Consular Appointment: 5 March, 2027, 07:30', attempts: [3, 3] });
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /exit 1/);
+});
+
+test('owner review: the booking backoff lasts at least five minutes', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { bot, booked } = makeBot({ appointment: UNCHANGED, attempts: [3, 3, 3, 3] });
+
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  now += 5 * 60 * 1000 - 1;
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(booked.length, 1);
+  now++;
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(booked.length, 2);
+});
+
+test('owner review: booking backoff survives a retry and re-login', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    let checks = 0;
+    VisaHttpClient.prototype.login = async () => {
+      console.log('login');
+      return {};
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      checks++;
+      if (checks === 2) throw new Error('Session expired');
+      if (checks === 4) process.exit(0);
+      return ['2035-11-10'];
+    };
+    VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
+    VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
+    VisaHttpClient.prototype.currentAppointment = async () => 'Consular Appointment: 4 March, 2036, 07:30';
+    VisaHttpClient.prototype.book = async () => {
+      console.log('POST');
+      return true;
+    };
+    await botCommand({ current: '2036-03-04', max: '2035-11-30' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/^POST$/gm) || []).length, 1, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/^login$/gm) || []).length, 2, result.stdout + result.stderr);
+  assert.match(result.stdout, /booking submissions paused until/);
+});
+
+test('owner review: explicit monthly step-down applies after each confirmed booking', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    let checks = 0;
+    Bot.prototype.initialize = async () => ({});
+    Bot.prototype.checkAvailableDate = async (session, current, min, max) => {
+      console.log('ceiling ' + max);
+      if (++checks === 2) process.exit(0);
+      return '2035-11-20';
+    };
+    Bot.prototype.bookAppointment = async () => true;
+    await botCommand({ current: '2036-03-04', max: '2035-11-30', monthStepDown: true });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /ceiling 2035-11-30/);
+  assert.match(result.stdout, /ceiling 2035-10-20/);
+});
+
+test('owner review: monthly improvement also constrains the first booking without max', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    Bot.prototype.initialize = async () => ({});
+    Bot.prototype.checkAvailableDate = async (session, current, min, max) => {
+      console.log('ceiling ' + max);
+      process.exit(0);
+    };
+    await botCommand({ current: '2036-03-04', monthStepDown: true });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /ceiling 2036-02-04/);
+});
+
+test('owner review: maximum date expires after local midnight, not before it', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-04-01T03:00:00Z') });
+    Bot.prototype.initialize = async () => ({});
+    Bot.prototype.checkAvailableDate = async () => {
+      console.log('unexpected poll');
+      process.exit(1);
+    };
+    await botCommand({ current: '2027-06-01', max: '2027-03-31' });
+  `, undefined, { TZ: 'America/Sao_Paulo' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /has passed/);
+  assert.doesNotMatch(result.stdout, /unexpected poll/);
+});
+
+test('owner review: unreadable post-booking state stays fatal even when saving diagnostics fails', async t => {
+  const directory = await temporaryDirectory(t);
+  await mkdir(join(directory, 'last-booking-response.html'));
+  const result = runCommand(`
+    let posts = 0;
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => ['2035-11-10'];
+    VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
+    VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
+    VisaHttpClient.prototype.currentAppointment = async () =>
+      posts ? '' : 'Consular Appointment: 4 March, 2036, 07:30';
+    VisaHttpClient.prototype._anonymousRequest = async () => new Response(
+      ${JSON.stringify(FORM)},
+      { headers: { 'set-cookie': '_yatri_session=fake; path=/' } }
+    );
+    VisaHttpClient.prototype._submitFormWithRedirect = async () => {
+      posts++;
+      console.log('POST ' + posts);
+      if (posts === 2) process.env.EMAIL = '';
+      return new Response('<p>Booking response</p>');
+    };
+    await botCommand({ current: '2036-03-04' });
+  `, directory);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/^POST /gm) || []).length, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /could not save last-booking-response.html/);
+  assert.match(result.stdout, /booking NOT confirmed/);
 });

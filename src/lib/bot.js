@@ -1,9 +1,10 @@
 import { VisaHttpClient } from './client.js';
-import { log, parseMaxDate } from './utils.js';
+import { log, parseDate, parseMaxDate } from './utils.js';
 
 // Based on https://github.com/jeangnc/us-visa-bot/issues/51: a hard ceiling so limited
 // reschedule attempts are never spent on dates that are only slightly earlier
-const toTs = (d) => Date.parse(d + 'T00:00:00Z');
+const toTs = (d) => parseDate(d);
+const BOOKING_BACKOFF_MS = 5 * 60 * 1000;
 
 // The group page shows dates like "4 March, 2027"
 const siteDate = (d) => {
@@ -11,16 +12,19 @@ const siteDate = (d) => {
   return `${t.getUTCDate()} ${t.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' })}, ${t.getUTCFullYear()}`;
 };
 
-// Last day of the month before `date`: after booking in November, only October is worth another attempt
+// Subtract a calendar month, clamping days such as March 31 to February's last day.
 export function nextMaxDate(date) {
   const d = new Date(toTs(date));
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0)).toISOString().slice(0, 10);
+  const previousMonth = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0));
+  previousMonth.setUTCDate(Math.min(d.getUTCDate(), previousMonth.getUTCDate()));
+  return previousMonth.toISOString().slice(0, 10);
 }
 
 export class Bot {
   constructor(config, options = {}) {
     this.config = config;
     this.dryRun = options.dryRun || false;
+    this.bookingRetryAfter = options.bookingRetryAfter || 0;
     this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password);
   }
 
@@ -30,6 +34,8 @@ export class Bot {
   }
 
   async checkAvailableDate(sessionHeaders, currentBookedDate, minDate, maxDate) {
+    const currentTs = parseDate(currentBookedDate, 'Current date');
+    const minTs = minDate ? parseDate(minDate, 'Minimum date') : null;
     const maxTs = maxDate ? parseMaxDate(maxDate) : null;
     const dates = await this.client.checkAvailableDate(
       sessionHeaders,
@@ -41,9 +47,6 @@ export class Bot {
       log("no dates available");
       return null;
     }
-
-    const currentTs = toTs(currentBookedDate);
-    const minTs = minDate ? toTs(minDate) : null;
 
     const goodDates = dates.filter(date => {
       const dateTs = toTs(date);
@@ -58,7 +61,7 @@ export class Bot {
         return false;
       }
 
-      if (minTs && dateTs < minTs) {
+      if (minTs !== null && dateTs < minTs) {
         log(`date ${date} is before minimum date (${minDate})`);
         return false;
       }
@@ -84,6 +87,11 @@ export class Bot {
     const { scheduleId, facilityId, ascFacilityId } = this.config;
     const maxTs = maxDate ? parseMaxDate(maxDate) : null;
 
+    if (Date.now() < this.bookingRetryAfter) {
+      log(`booking submissions paused until ${new Date(this.bookingRetryAfter).toISOString()}`);
+      return false;
+    }
+
     // Safety re-check before booking
     if (maxTs !== null && toTs(date) > maxTs) {
       log(`Refusing to book ${date} because it is after max date (${maxDate})`);
@@ -105,6 +113,12 @@ export class Bot {
 
     const summary = `${date} ${time}${asc ? ` + ASC ${asc.date} ${asc.time}` : ''}`;
     log(`booking ${summary}`);
+
+    const appointmentBefore = this.dryRun ? null : await this.client.currentAppointment(sessionHeaders, scheduleId);
+    if (!this.dryRun && !appointmentBefore) {
+      log('Cannot read the existing appointment with this page layout; not posting. Check the site manually before restarting.');
+      process.exit(1);
+    }
 
     const attemptsBefore = this.dryRun ? null : await this.client.remainingAttempts(sessionHeaders, scheduleId);
     const submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
@@ -129,17 +143,20 @@ export class Bot {
     }
 
     if (new RegExp(`\\b${siteDate(date)}`).test(appointment)) {
-      log(`booked ${summary} (attempts left: ${attemptsAfter ?? 'n/a'})`);
+      log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
       return true;
     }
 
-    // Only keep looking when nothing changed and the attempt counter proves no attempt was spent
-    if (!appointment || attemptsBefore === null || attemptsAfter !== attemptsBefore) {
-      log(`booking NOT confirmed for ${summary}: site shows "${appointment}", attempts left ${attemptsBefore} -> ${attemptsAfter}. Check the site manually before restarting.`);
+    const sameLimit = attemptsBefore.kind === 'limited' &&
+      attemptsAfter.kind === 'limited' && attemptsBefore.remaining === attemptsAfter.remaining;
+    const noLimit = attemptsBefore.kind === 'unlimited' && attemptsAfter.kind === 'unlimited';
+    if (appointment !== appointmentBefore || (!sameLimit && !noLimit)) {
+      log(`booking NOT confirmed for ${summary}: site shows "${appointment}", attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
       process.exit(1);
     }
 
-    log(`booking ${summary} was not applied (slot probably taken): site still shows "${appointment}", attempts left ${attemptsAfter}. Keep looking.`);
+    this.bookingRetryAfter = Date.now() + BOOKING_BACKOFF_MS;
+    log(`booking ${summary} was not applied: the appointment and limit state are unchanged. Booking submissions paused for at least 5 minutes.`);
     return false;
   }
 
