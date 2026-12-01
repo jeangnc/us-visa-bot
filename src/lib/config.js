@@ -2,21 +2,16 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-// Index matches Date#getUTCDay()
 export const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
-// "mon,wed" -> [1, 3]; unset or "all" -> null (any day)
 export function parseWeekdays(value, name) {
   if (!value || value.trim().toLowerCase() === 'all') return null;
 
   const days = value.split(',').map(d => d.trim().toLowerCase());
-  const invalid = days.filter(d => !WEEKDAYS.includes(d));
-
-  if (invalid.length > 0) {
+  if (days.some(d => !WEEKDAYS.includes(d))) {
     console.error(`${name} must be "all" or a comma-separated list of ${WEEKDAYS.join(', ')}; got "${value}"`);
     process.exit(1);
   }
-
   return days.map(d => WEEKDAYS.indexOf(d));
 }
 

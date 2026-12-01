@@ -1,22 +1,31 @@
 import { Bot, nextMaxDate } from '../lib/bot.js';
+import { BookingSubmissionError } from '../lib/client.js';
 import { getConfig, WEEKDAYS } from '../lib/config.js';
-import { log, sleep, isSocketHangupError } from '../lib/utils.js';
+import { log, sleep, isSocketHangupError, parseDate } from '../lib/utils.js';
 
 const COOLDOWN = 3600; // 1 hour in seconds
 
 export async function botCommand(options) {
   const config = getConfig();
-  const bot = new Bot(config, { dryRun: options.dryRun });
+  const bot = new Bot(config, { dryRun: options.dryRun, bookingRetryAfter: options.bookingRetryAfter });
   let currentBookedDate = options.current;
   const targetDate = options.target;
   const minDate = options.min;
   // options.max also carries a lowered ceiling across the retry restarts below
   let maxDate = options.max || config.maxDate;
 
-  // A malformed date parses to NaN and would silently disable the ceiling
-  if (maxDate && !/^\d{4}-\d{2}-\d{2}$/.test(maxDate)) {
-    console.error(`Max date must be YYYY-MM-DD, got "${maxDate}"`);
+  try {
+    parseDate(currentBookedDate, 'Current date');
+    if (minDate) parseDate(minDate, 'Minimum date');
+    if (maxDate) parseDate(maxDate, 'Max date');
+  } catch (err) {
+    console.error(err.message);
     process.exit(1);
+  }
+
+  if (options.monthStepDown) {
+    const monthCeiling = nextMaxDate(currentBookedDate);
+    if (!maxDate || monthCeiling < maxDate) maxDate = monthCeiling;
   }
 
   log(`Initializing with current date ${currentBookedDate}`);
@@ -26,7 +35,7 @@ export async function botCommand(options) {
   }
 
   if (config.consulateWeekdays || config.ascWeekdays) {
-    const days = (weekdays) => (weekdays ? weekdays.map(d => WEEKDAYS[d]).join(', ') : 'all');
+    const days = weekdays => weekdays ? weekdays.map(d => WEEKDAYS[d]).join(', ') : 'all';
     log(`Weekdays: interview ${days(config.consulateWeekdays)}; ASC ${days(config.ascWeekdays)}`);
   }
 
@@ -46,7 +55,9 @@ export async function botCommand(options) {
     const sessionHeaders = await bot.initialize();
 
     while (true) {
-      if (maxDate && maxDate < new Date().toISOString().slice(0, 10)) {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      if (maxDate && new Date(maxDate + 'T00:00:00').getTime() < today.getTime()) {
         log(`Max date ${maxDate} has passed, nothing left to look for. Stopping.`);
         process.exit(0);
       }
@@ -60,12 +71,12 @@ export async function botCommand(options) {
 
       if (availableDate) {
         const booked = await bot.bookAppointment(sessionHeaders, availableDate, maxDate);
+        options = { ...options, bookingRetryAfter: bot.bookingRetryAfter };
 
         if (booked) {
-          // Update current date; with a max date, only a whole month earlier is worth another attempt
           currentBookedDate = availableDate;
 
-          if (maxDate) {
+          if (options.monthStepDown) {
             maxDate = nextMaxDate(availableDate);
             log(`Rescheduled to ${availableDate}. From now on only dates up to ${maxDate} count.`);
           }
@@ -86,6 +97,11 @@ export async function botCommand(options) {
       await sleep(config.refreshDelay);
     }
   } catch (err) {
+    if (err instanceof BookingSubmissionError) {
+      log(err.message);
+      process.exit(1);
+    }
+
     if (isSocketHangupError(err)) {
       log(`Socket hangup error: ${err.message}. Trying again after ${COOLDOWN} seconds...`);
       await sleep(COOLDOWN);

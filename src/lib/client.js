@@ -12,6 +12,8 @@ const COMMON_HEADERS = {
   'Cache-Control': 'no-store'
 };
 
+export class BookingSubmissionError extends Error {}
+
 export class VisaHttpClient {
   constructor(countryCode, email, password) {
     this.baseUri = getBaseUri(countryCode);
@@ -56,12 +58,28 @@ export class VisaHttpClient {
       .then(data => data['business_times'][0] || data['available_times'][0]);
   }
 
-  // "You have N remaining attempt(s)" from the scheduling limit warning; null when the account has no limit
+  // Only a complete, recognized form without a warning establishes the no-counter flow.
   async remainingAttempts(headers, scheduleId) {
-    const { $ } = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers)
-      .then(response => this._loadPage(response));
-    const match = $('body').text().match(/You have (\d+) remaining attempt/);
-    return match ? Number(match[1]) : null;
+    const response = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers);
+    if (!response.ok) {
+      log(`remaining-attempt counter is unreadable: HTTP ${response.status}`);
+      return { kind: 'unknown' };
+    }
+    const { $ } = await this._loadPage(response);
+    const text = $('body').text();
+    const match = text.match(/You have (\d+) remaining attempt/);
+    if (match) return { kind: 'limited', remaining: Number(match[1]) };
+
+    const form = $('#appointment-form');
+    if (!/remaining attempt/i.test(text) &&
+        form.find('#appointments_consulate_appointment_facility_id').length &&
+        form.find('input[name="authenticity_token"]').val() &&
+        form.find('#appointments_submit').length) {
+      return { kind: 'unlimited' };
+    }
+
+    log('remaining-attempt counter is unreadable on this page');
+    return { kind: 'unknown' };
   }
 
   // e.g. "Consular Appointment: 4 March, 2027, 07:30 ..." as shown on the group page
@@ -122,10 +140,24 @@ export class VisaHttpClient {
       return true;
     }
 
-    const res = await this._submitFormWithRedirect(url, page.headers, bookingData);
-    // The site's response is the only record of why a booking was not applied
-    await writeFile('last-booking-response.html', await res.text());
-    log(`booking response: ${res.status} ${res.url} (saved to last-booking-response.html)`);
+    let res, html;
+    try {
+      res = await this._submitFormWithRedirect(url, page.headers, bookingData);
+      html = await res.text();
+    } catch (cause) {
+      throw new BookingSubmissionError(
+        `Booking submission outcome is uncertain (${cause.message}). Check the site manually before restarting.`,
+        { cause }
+      );
+    }
+
+    log(`booking response: ${res.status} ${res.url}`);
+    try {
+      await writeFile('last-booking-response.html', html);
+      log('saved booking response to last-booking-response.html');
+    } catch (err) {
+      log(`could not save last-booking-response.html (${err.message}); continuing to booking verification`);
+    }
     return true;
   }
 
