@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import nock from 'nock';
 import { VisaHttpClient } from '../src/lib/client.js';
@@ -6,6 +9,12 @@ import { VisaHttpClient } from '../src/lib/client.js';
 const origin = 'https://ais.usvisa-info.com';
 const prefix = '/en-test/niv';
 const headers = { Cookie: '_yatri_session=fake-session' };
+const appointmentForm = `<meta name="csrf-token" content="booking-csrf-token">
+  <form id="appointment-form">
+    <input name="authenticity_token" value="booking-form-token">
+    <select id="appointments_consulate_appointment_facility_id"></select>
+    <input id="appointments_submit" value="Reschedule">
+  </form>`;
 let client;
 
 beforeEach(t => {
@@ -64,16 +73,24 @@ for (const [description, response, expected] of [
   });
 }
 
-test('booking refreshes CSRF/session headers and posts the exact appointment fields', async () => {
+test('booking refreshes CSRF/session headers and posts the exact appointment fields', async t => {
+  const cwd = process.cwd();
+  const directory = await mkdtemp(join(tmpdir(), 'us-visa-client-test-'));
+  t.after(async () => {
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  });
+  process.chdir(directory);
+
   nock(origin)
     .get(`${prefix}/schedule/123/appointment`)
+    .query({ confirmed_limit_message: '1', commit: 'Continue' })
     .matchHeader('Cookie', headers.Cookie)
-    .reply(200, '<meta name="csrf-token" content="booking-csrf-token">', {
+    .reply(200, appointmentForm, {
       'Set-Cookie': '_yatri_session=booking-session; Path=/; HttpOnly'
     })
     .post(`${prefix}/schedule/123/appointment`, {
-      utf8: '\u2713',
-      authenticity_token: 'booking-csrf-token',
+      authenticity_token: 'booking-form-token',
       confirmed_limit_message: '1',
       use_consulate_appointment_capacity: 'true',
       'appointments[consulate_appointment][facility_id]': '456',
@@ -81,7 +98,8 @@ test('booking refreshes CSRF/session headers and posts the exact appointment fie
       'appointments[consulate_appointment][time]': '09:00',
       'appointments[asc_appointment][facility_id]': '',
       'appointments[asc_appointment][date]': '',
-      'appointments[asc_appointment][time]': ''
+      'appointments[asc_appointment][time]': '',
+      commit: 'Reschedule'
     })
     .matchHeader('Cookie', '_yatri_session=booking-session')
     .matchHeader('X-CSRF-Token', 'booking-csrf-token')
@@ -89,9 +107,20 @@ test('booking refreshes CSRF/session headers and posts the exact appointment fie
     .get(`${prefix}/schedule/123/continue_actions`)
     .reply(200, 'Appointment page');
 
-  const response = await client.book(headers, '123', '456', '2030-06-01', '09:00');
+  const submitted = await client.book(headers, '123', '456', '2030-06-01', '09:00');
 
-  assert.equal(response.status, 200);
+  assert.equal(submitted, true);
+});
+
+test('dry-run reaches the appointment form without submitting a POST', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment`)
+    .query({ confirmed_limit_message: '1', commit: 'Continue' })
+    .reply(200, appointmentForm, {
+      'Set-Cookie': '_yatri_session=booking-session; Path=/; HttpOnly'
+    });
+
+  assert.equal(await client.book(headers, '123', '456', '2030-06-01', '09:00', null, true), true);
 });
 
 test('surfaces appointment API errors instead of treating them as empty availability', async () => {
@@ -118,3 +147,54 @@ test('the test harness blocks unmocked HTTP requests', async () => {
     /Disallowed net connect/
   );
 });
+
+test('owner review: no-limit pages and unreadable counters have different states', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment`)
+    .reply(200, appointmentForm, { 'Set-Cookie': '_yatri_session=valid; Path=/' })
+    .get(`${prefix}/schedule/123/appointment`)
+    .reply(200, '<form id="sign-in-form">Sign in</form>', { 'Set-Cookie': '_yatri_session=expired; Path=/' });
+
+  const withoutLimit = await client.remainingAttempts(headers, '123');
+  const unreadable = await client.remainingAttempts(headers, '123');
+  assert.deepEqual(withoutLimit, { kind: 'unlimited' });
+  assert.deepEqual(unreadable, { kind: 'unknown' });
+});
+
+test('owner review: an HTTP error never establishes a no-limit account', async () => {
+  nock(origin)
+    .get(`${prefix}/schedule/123/appointment`)
+    .reply(503, appointmentForm, { 'Set-Cookie': '_yatri_session=error; Path=/' });
+  assert.deepEqual(await client.remainingAttempts(headers, '123'), { kind: 'unknown' });
+});
+
+for (const [body, expected] of [
+  ['You have 3 remaining attempts', { kind: 'limited', remaining: 3 }],
+  ['You have 0 remaining attempts', { kind: 'limited', remaining: 0 }],
+  [appointmentForm + '<p>You have unknown remaining attempts</p>', { kind: 'unknown' }],
+  ['<form id="appointment-form"><select id="appointments_consulate_appointment_facility_id"></select></form>', { kind: 'unknown' }]
+]) {
+  test(`owner review: recognizes attempt state ${JSON.stringify(expected)} without guessing`, async () => {
+    nock(origin)
+      .get(`${prefix}/schedule/123/appointment`)
+      .reply(200, body, { 'Set-Cookie': '_yatri_session=state; Path=/' });
+    assert.deepEqual(await client.remainingAttempts(headers, '123'), expected);
+  });
+}
+
+for (const missing of ['group link', 'appointment element']) {
+  test(`owner review: a missing ${missing} cannot confirm an appointment`, async () => {
+    const scope = nock(origin)
+      .get(`${prefix}/schedule/123/continue_actions`)
+      .reply(200, missing === 'group link' ? '<p>Actions</p>' : '<a href="/en-test/niv/groups/1">Group</a>', {
+        'Set-Cookie': '_yatri_session=actions; Path=/'
+      });
+    if (missing === 'appointment element') {
+      scope.get(`${prefix}/groups/1`).reply(200, '<p>No matching appointment element</p>', {
+        'Set-Cookie': '_yatri_session=group; Path=/'
+      });
+    }
+
+    assert.equal(await client.currentAppointment(headers, '123'), '');
+  });
+}
