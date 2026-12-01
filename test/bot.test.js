@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Response } from 'node-fetch';
 import { Bot, nextMaxDate } from '../src/lib/bot.js';
 import { VisaHttpClient } from '../src/lib/client.js';
@@ -66,8 +69,82 @@ test('refuses to book after the ceiling', async () => {
   assert.equal(booked.length, 0);
 });
 
+test('rejects impossible max dates instead of disabling either booking guard', async () => {
+  for (const maxDate of ['2035-13-01', '2035-02-29', '2035-04-31']) {
+    const { bot, booked } = makeBot({ dates: ['2036-02-01'] });
+    await assert.rejects(bot.checkAvailableDate({}, '2036-03-04', undefined, maxDate), /Max date must be a valid YYYY-MM-DD date/);
+    await assert.rejects(bot.bookAppointment({}, '2036-02-01', maxDate), /Max date must be a valid YYYY-MM-DD date/);
+    assert.equal(booked.length, 0);
+  }
+});
+
+test('accepts a real leap day as the max date', async () => {
+  const { bot } = makeBot({ dates: ['2028-03-01', '2028-02-29'] });
+  assert.equal(await bot.checkAvailableDate({}, '2028-03-04', undefined, '2028-02-29'), '2028-02-29');
+});
+
+function runCommand(script, cwd) {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import { botCommand } from ${JSON.stringify(new URL('../src/commands/bot.js', import.meta.url).href)};
+    import { Bot } from ${JSON.stringify(new URL('../src/lib/bot.js', import.meta.url).href)};
+    import { VisaHttpClient } from ${JSON.stringify(new URL('../src/lib/client.js', import.meta.url).href)};
+    import { Response } from ${JSON.stringify(import.meta.resolve('node-fetch'))};
+    ${script}
+  `], {
+    cwd,
+    env: {
+      ...process.env,
+      EMAIL: 'offline@example.invalid',
+      PASSWORD: 'not-a-real-password',
+      COUNTRY_CODE: 'br',
+      SCHEDULE_ID: '1',
+      FACILITY_ID: '56',
+      ASC_FACILITY_ID: '',
+      MAX_DATE: ''
+    },
+    encoding: 'utf8',
+    timeout: 5000
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+test('rejects invalid CLI and environment max dates before logging in', () => {
+  for (const source of ['cli', 'env']) {
+    const result = runCommand(`
+      Bot.prototype.initialize = async () => {
+        console.log('unexpected login');
+        process.exit(0);
+      };
+      if (${JSON.stringify(source)} === 'env') process.env.MAX_DATE = '2035-02-29';
+      await botCommand({ current: '2036-03-04', max: ${source === 'cli' ? "'2035-13-01'" : 'undefined'} });
+    `);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stderr, /Max date must be a valid YYYY-MM-DD date/);
+    assert.doesNotMatch(result.stdout, /unexpected login/);
+  }
+});
+
 test('never books without an ASC (CASV) slot', async () => {
   const { bot, booked } = makeBot({ ascDates: [] });
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), false);
+  assert.equal(booked.length, 0);
+});
+
+test('tries another ASC day when the first day has no available time', async () => {
+  const { bot, booked } = makeBot({ ascDates: ['2026-10-27', '2026-10-28'] });
+  bot.client.checkAvailableTime = async (headers, schedule, facility, date) =>
+    facility === config.ascFacilityId && date === '2026-10-27' ? undefined : '08:30';
+
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), true);
+  assert.deepEqual(booked[0][5], { facilityId: '60', date: '2026-10-28', time: '08:30' });
+});
+
+test('never submits when all ASC days have no available times', async () => {
+  const { bot, booked } = makeBot({ ascDates: ['2026-10-27', '2026-10-28'] });
+  bot.client.checkAvailableTime = async (headers, schedule, facility) =>
+    facility === config.ascFacilityId ? undefined : '08:30';
+
   assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), false);
   assert.equal(booked.length, 0);
 });
@@ -130,10 +207,67 @@ function makeClient(pages) {
   return { client, calls };
 }
 
+async function temporaryDirectory(t) {
+  const directory = await mkdtemp(join(tmpdir(), 'us-visa-bot-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+for (const failure of ['post', 'response', 'save']) {
+  test(`stops without retrying when ${failure} fails after starting the booking POST`, async (t) => {
+    const directory = await temporaryDirectory(t);
+    if (failure === 'save') await mkdir(join(directory, 'last-booking-response.html'));
+
+    const result = runCommand(`
+      let posts = 0;
+      // Make any unsafe retry observable without waiting for the cooldown.
+      globalThis.setTimeout = (callback) => queueMicrotask(callback);
+      VisaHttpClient.prototype.login = async () => {
+        console.log('login');
+        return {};
+      };
+      VisaHttpClient.prototype.checkAvailableDate = async () => [posts ? '2035-11-09' : '2035-11-10'];
+      VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
+      VisaHttpClient.prototype.remainingAttempts = async () => 3;
+      VisaHttpClient.prototype.currentAppointment = async () => {
+        console.log('unexpected confirmation');
+        process.exit(0);
+      };
+      VisaHttpClient.prototype._anonymousRequest = async () => new Response(
+        ${JSON.stringify(FORM)},
+        { headers: { 'set-cookie': '_yatri_session=fake; path=/' } }
+      );
+      VisaHttpClient.prototype._submitFormWithRedirect = async () => {
+        posts++;
+        console.log('POST ' + posts);
+        if (posts === 2) process.env.EMAIL = '';
+        if (${JSON.stringify(failure)} === 'post') {
+          throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+        }
+        if (${JSON.stringify(failure)} === 'response') {
+          return { text: async () => { throw new Error('incomplete response body'); } };
+        }
+        return new Response('<p>Booking applied</p>');
+      };
+      await botCommand({ current: '2036-03-04', max: '2035-11-30' });
+    `, directory);
+
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.equal((result.stdout.match(/^POST /gm) || []).length, 1, result.stdout + result.stderr);
+    assert.equal((result.stdout.match(/^login$/gm) || []).length, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /Check the site manually before restarting/);
+    assert.doesNotMatch(result.stdout, /unexpected confirmation/);
+  });
+}
+
 test('group booking walks limit warning -> applicant picker -> form, then posts exactly the form fields', async (t) => {
   const cwd = process.cwd();
-  process.chdir(tmpdir()); // book() saves the response page to the working directory
-  t.after(() => process.chdir(cwd));
+  const directory = await mkdtemp(join(tmpdir(), 'us-visa-bot-test-'));
+  t.after(async () => {
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  });
+  process.chdir(directory);
   const { client, calls } = makeClient([PICKER, FORM]);
 
   const ok = await client.book({ Cookie: '_yatri_session=s0' }, '9', '56', '2026-11-10', '08:30', { facilityId: '60', date: '2026-10-27', time: '07:15' });

@@ -1,5 +1,5 @@
 import { VisaHttpClient } from './client.js';
-import { log } from './utils.js';
+import { log, parseMaxDate } from './utils.js';
 
 // Based on https://github.com/jeangnc/us-visa-bot/issues/51: a hard ceiling so limited
 // reschedule attempts are never spent on dates that are only slightly earlier
@@ -30,6 +30,7 @@ export class Bot {
   }
 
   async checkAvailableDate(sessionHeaders, currentBookedDate, minDate, maxDate) {
+    const maxTs = maxDate ? parseMaxDate(maxDate) : null;
     const dates = await this.client.checkAvailableDate(
       sessionHeaders,
       this.config.scheduleId,
@@ -42,7 +43,6 @@ export class Bot {
     }
 
     const currentTs = toTs(currentBookedDate);
-    const maxTs = maxDate ? toTs(maxDate) : null;
     const minTs = minDate ? toTs(minDate) : null;
 
     const goodDates = dates.filter(date => {
@@ -53,7 +53,7 @@ export class Bot {
         return false;
       }
 
-      if (maxTs && dateTs > maxTs) {
+      if (maxTs !== null && dateTs > maxTs) {
         log(`date ${date} is after max date (${maxDate})`);
         return false;
       }
@@ -82,9 +82,10 @@ export class Bot {
   // Returns false when nothing was submitted; exits when a submitted booking isn't confirmed
   async bookAppointment(sessionHeaders, date, maxDate) {
     const { scheduleId, facilityId, ascFacilityId } = this.config;
+    const maxTs = maxDate ? parseMaxDate(maxDate) : null;
 
     // Safety re-check before booking
-    if (maxDate && toTs(date) > toTs(maxDate)) {
+    if (maxTs !== null && toTs(date) > maxTs) {
       log(`Refusing to book ${date} because it is after max date (${maxDate})`);
       return false;
     }
@@ -153,13 +154,17 @@ export class Bot {
       return null;
     }
 
-    const ascTime = await this.client.checkAvailableTime(sessionHeaders, scheduleId, ascFacilityId, ascDates[0], query);
+    for (const ascDate of ascDates) {
+      const ascTime = await this.client.checkAvailableTime(sessionHeaders, scheduleId, ascFacilityId, ascDate, query);
 
-    if (!ascTime) {
-      log(`no ASC time slots for ${ascDates[0]}`);
-      return null;
+      if (!ascTime) {
+        log(`no ASC time slots for ${ascDate}`);
+        continue;
+      }
+
+      return { facilityId: ascFacilityId, date: ascDate, time: ascTime };
     }
 
-    return { facilityId: ascFacilityId, date: ascDates[0], time: ascTime };
+    return null;
   }
 }

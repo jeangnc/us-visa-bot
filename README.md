@@ -124,10 +124,11 @@ npm start -- --help
 Some countries limit how many times you can reschedule (e.g. Brazil and Canada allow 3). Without constraints the bot would spend an attempt on any earlier date, even one only a day earlier.
 
 With a max date (`MAX_DATE` or `--max`):
+- Invalid or nonexistent calendar dates are rejected before login.
 - Dates after the max date are ignored.
 - After each booking, the max date steps down to **the end of the previous month**, so another attempt is only spent to gain at least a whole month. Example: with `--max 2026-11-30`, booking Nov 20 makes only October count; booking in October makes September the limit, which is already in the past, so the bot stops.
 - The bot stops when the max date has passed, because nothing else can be found.
-- If the site does not confirm a submitted booking, the bot stops instead of retrying, so an unknown state never costs a second attempt. Check the site before restarting.
+- If the site does not confirm a submitted booking, the bot stops instead of retrying, so an unknown state never costs a second attempt. Errors during the POST, reading its response, or saving that response also stop the bot without an automatic retry. Check the site before restarting.
 
 ## Rate Limiting (Soft Ban)
 
@@ -151,7 +152,7 @@ The bot will:
    - Must be after minimum date (`-m`) if specified
    - Must be before maximum date (`--max` / `MAX_DATE`) if specified
    - Will exit successfully if target date (`-t`) is reached
-4. **Find an ASC slot** for the chosen interview slot when `ASC_FACILITY_ID` is set (no ASC slot, no booking)
+4. **Find an ASC slot** for the chosen interview slot when `ASC_FACILITY_ID` is set, trying the returned ASC days until a time is found (no ASC slot, no booking)
 5. **Book** the appointment the same way the site does: confirm the scheduling limit warning, select every applicant of a group schedule, then submit
 6. **Continue** monitoring until target is reached or manually stopped
 

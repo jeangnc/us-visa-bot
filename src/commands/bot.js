@@ -1,6 +1,7 @@
 import { Bot, nextMaxDate } from '../lib/bot.js';
+import { BookingSubmissionError } from '../lib/client.js';
 import { getConfig } from '../lib/config.js';
-import { log, sleep, isSocketHangupError } from '../lib/utils.js';
+import { log, sleep, isSocketHangupError, parseMaxDate } from '../lib/utils.js';
 
 const COOLDOWN = 3600; // 1 hour in seconds
 
@@ -13,10 +14,13 @@ export async function botCommand(options) {
   // options.max also carries a lowered ceiling across the retry restarts below
   let maxDate = options.max || config.maxDate;
 
-  // A malformed date parses to NaN and would silently disable the ceiling
-  if (maxDate && !/^\d{4}-\d{2}-\d{2}$/.test(maxDate)) {
-    console.error(`Max date must be YYYY-MM-DD, got "${maxDate}"`);
-    process.exit(1);
+  if (maxDate) {
+    try {
+      parseMaxDate(maxDate);
+    } catch (err) {
+      console.error(err.message);
+      process.exit(1);
+    }
   }
 
   log(`Initializing with current date ${currentBookedDate}`);
@@ -81,6 +85,11 @@ export async function botCommand(options) {
       await sleep(config.refreshDelay);
     }
   } catch (err) {
+    if (err instanceof BookingSubmissionError) {
+      log(err.message);
+      process.exit(1);
+    }
+
     if (isSocketHangupError(err)) {
       log(`Socket hangup error: ${err.message}. Trying again after ${COOLDOWN} seconds...`);
       await sleep(COOLDOWN);

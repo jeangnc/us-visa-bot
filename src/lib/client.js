@@ -12,6 +12,8 @@ const COMMON_HEADERS = {
   'Cache-Control': 'no-store'
 };
 
+export class BookingSubmissionError extends Error {}
+
 export class VisaHttpClient {
   constructor(countryCode, email, password) {
     this.baseUri = getBaseUri(countryCode);
@@ -122,11 +124,18 @@ export class VisaHttpClient {
       return true;
     }
 
-    const res = await this._submitFormWithRedirect(url, page.headers, bookingData);
-    // The site's response is the only record of why a booking was not applied
-    await writeFile('last-booking-response.html', await res.text());
-    log(`booking response: ${res.status} ${res.url} (saved to last-booking-response.html)`);
-    return true;
+    try {
+      const res = await this._submitFormWithRedirect(url, page.headers, bookingData);
+      // The site's response is the only record of why a booking was not applied
+      await writeFile('last-booking-response.html', await res.text());
+      log(`booking response: ${res.status} ${res.url} (saved to last-booking-response.html)`);
+      return true;
+    } catch (cause) {
+      throw new BookingSubmissionError(
+        `Booking submission outcome is uncertain (${cause.message}). Check the site manually before restarting.`,
+        { cause }
+      );
+    }
   }
 
   // Private request methods
