@@ -10,7 +10,9 @@ const emptyConfig = {
   PASSWORD: '',
   SCHEDULE_ID: '',
   FACILITY_ID: '',
+  ASC_FACILITY_ID: '',
   COUNTRY_CODE: '',
+  MAX_DATE: '',
   REFRESH_DELAY: ''
 };
 
@@ -31,6 +33,7 @@ for (const args of [[], ['bot']]) {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /--current/);
     assert.match(result.stdout, /--dry-run/);
+    assert.match(result.stdout, /--month-step-down/);
   });
 
   test(`CLI rejects a missing current date (${args[0] || 'default command'})`, () => {
@@ -60,7 +63,9 @@ for (const refreshDelay of ['', '10']) {
       PASSWORD: 'fake-password',
       SCHEDULE_ID: '123',
       FACILITY_ID: '456',
+      ASC_FACILITY_ID: '789',
       COUNTRY_CODE: 'test',
+      MAX_DATE: '2030-06-30',
       REFRESH_DELAY: refreshDelay
     });
 
@@ -70,7 +75,9 @@ for (const refreshDelay of ['', '10']) {
       password: 'fake-password',
       scheduleId: '123',
       facilityId: '456',
+      ascFacilityId: '789',
       countryCode: 'test',
+      maxDate: '2030-06-30',
       refreshDelay: refreshDelay ? 10 : 3
     });
   });
