@@ -13,6 +13,8 @@ const emptyConfig = {
   ASC_FACILITY_ID: '',
   COUNTRY_CODE: '',
   MAX_DATE: '',
+  CONSULATE_WEEKDAYS: '',
+  ASC_WEEKDAYS: '',
   REFRESH_DELAY: ''
 };
 
@@ -66,6 +68,8 @@ for (const refreshDelay of ['', '10']) {
       ASC_FACILITY_ID: '789',
       COUNTRY_CODE: 'test',
       MAX_DATE: '2030-06-30',
+      CONSULATE_WEEKDAYS: 'Mon,wed',
+      ASC_WEEKDAYS: 'fri',
       REFRESH_DELAY: refreshDelay
     });
 
@@ -78,6 +82,8 @@ for (const refreshDelay of ['', '10']) {
       ascFacilityId: '789',
       countryCode: 'test',
       maxDate: '2030-06-30',
+      consulateWeekdays: [1, 3],
+      ascWeekdays: [5],
       refreshDelay: refreshDelay ? 10 : 3
     });
   });

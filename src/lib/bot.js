@@ -1,16 +1,20 @@
 import { VisaHttpClient } from './client.js';
+import { WEEKDAYS } from './config.js';
 import { log, parseDate, parseMaxDate } from './utils.js';
 
 // Based on https://github.com/jeangnc/us-visa-bot/issues/51: a hard ceiling so limited
 // reschedule attempts are never spent on dates that are only slightly earlier
 const toTs = (d) => parseDate(d);
+const weekday = (d) => new Date(toTs(d)).getUTCDay();
+const isAllowedDay = (d, weekdays) => !weekdays || weekdays.includes(weekday(d));
 const BOOKING_BACKOFF_MS = 5 * 60 * 1000;
 
-// The group page shows dates like "4 March, 2027"
-const siteDate = (d) => {
-  const t = new Date(toTs(d));
-  return `${t.getUTCDate()} ${t.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' })}, ${t.getUTCFullYear()}`;
-};
+const isReadableSlot = slot => typeof slot?.date === 'string' &&
+  typeof slot?.time === 'string' && typeof slot?.text === 'string' && slot.text.length > 0;
+const isReadableAppointment = (appointment, requireAsc) =>
+  isReadableSlot(appointment?.consulate) && (!requireAsc || isReadableSlot(appointment?.asc));
+const matchesSlot = (actual, expected) =>
+  isReadableSlot(actual) && actual.date === expected.date && actual.time === expected.time;
 
 // Subtract a calendar month, clamping days such as March 31 to February's last day.
 export function nextMaxDate(date) {
@@ -66,6 +70,11 @@ export class Bot {
         return false;
       }
 
+      if (!isAllowedDay(date, this.config.consulateWeekdays)) {
+        log(`date ${date} is a ${WEEKDAYS[weekday(date)]}, not an allowed interview weekday`);
+        return false;
+      }
+
       return true;
     });
 
@@ -92,9 +101,13 @@ export class Bot {
       return false;
     }
 
-    // Safety re-check before booking
     if (maxTs !== null && toTs(date) > maxTs) {
       log(`Refusing to book ${date} because it is after max date (${maxDate})`);
+      return false;
+    }
+
+    if (!isAllowedDay(date, this.config.consulateWeekdays)) {
+      log(`Refusing to book ${date} because ${WEEKDAYS[weekday(date)]} is not an allowed interview weekday`);
       return false;
     }
 
@@ -115,7 +128,7 @@ export class Bot {
     log(`booking ${summary}`);
 
     const appointmentBefore = this.dryRun ? null : await this.client.currentAppointment(sessionHeaders, scheduleId);
-    if (!this.dryRun && !appointmentBefore) {
+    if (!this.dryRun && !isReadableAppointment(appointmentBefore, Boolean(asc))) {
       log('Cannot read the existing appointment with this page layout; not posting. Check the site manually before restarting.');
       process.exit(1);
     }
@@ -142,7 +155,9 @@ export class Bot {
       process.exit(1);
     }
 
-    if (new RegExp(`\\b${siteDate(date)}`).test(appointment)) {
+    if (isReadableAppointment(appointment, Boolean(asc)) &&
+        matchesSlot(appointment.consulate, { date, time }) &&
+        (!asc || matchesSlot(appointment.asc, asc))) {
       log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
       return true;
     }
@@ -150,8 +165,11 @@ export class Bot {
     const sameLimit = attemptsBefore.kind === 'limited' &&
       attemptsAfter.kind === 'limited' && attemptsBefore.remaining === attemptsAfter.remaining;
     const noLimit = attemptsBefore.kind === 'unlimited' && attemptsAfter.kind === 'unlimited';
-    if (appointment !== appointmentBefore || (!sameLimit && !noLimit)) {
-      log(`booking NOT confirmed for ${summary}: site shows "${appointment}", attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
+    const unchanged = isReadableAppointment(appointment, Boolean(asc)) &&
+      appointment.consulate.text === appointmentBefore.consulate.text &&
+      (appointment.asc?.text ?? null) === (appointmentBefore.asc?.text ?? null);
+    if (!unchanged || (!sameLimit && !noLimit)) {
+      log(`booking NOT confirmed for ${summary}: appointment changed or is unreadable, attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
       process.exit(1);
     }
 
@@ -162,7 +180,7 @@ export class Bot {
 
   // The ASC slot must be booked together, otherwise the site drops the existing ASC appointment
   async findAscSlot(sessionHeaders, date, time) {
-    const { scheduleId, facilityId, ascFacilityId } = this.config;
+    const { scheduleId, facilityId, ascFacilityId, ascWeekdays } = this.config;
     const query = `&consulate_id=${facilityId}&consulate_date=${date}&consulate_time=${time}`;
     const ascDates = await this.client.checkAvailableDate(sessionHeaders, scheduleId, ascFacilityId, query);
 
@@ -172,6 +190,11 @@ export class Bot {
     }
 
     for (const ascDate of ascDates) {
+      if (!isAllowedDay(ascDate, ascWeekdays)) {
+        log(`ASC date ${ascDate} is a ${WEEKDAYS[weekday(ascDate)]}, not an allowed ASC weekday`);
+        continue;
+      }
+
       const ascTime = await this.client.checkAvailableTime(sessionHeaders, scheduleId, ascFacilityId, ascDate, query);
 
       if (!ascTime) {

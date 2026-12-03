@@ -2,6 +2,19 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
+export const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+export function parseWeekdays(value, name) {
+  if (!value || value.trim().toLowerCase() === 'all') return null;
+
+  const days = value.split(',').map(d => d.trim().toLowerCase());
+  if (days.some(d => !WEEKDAYS.includes(d))) {
+    console.error(`${name} must be "all" or a comma-separated list of ${WEEKDAYS.join(', ')}; got "${value}"`);
+    process.exit(1);
+  }
+  return days.map(d => WEEKDAYS.indexOf(d));
+}
+
 export function getConfig() {
   const config = {
     email: process.env.EMAIL,
@@ -11,6 +24,8 @@ export function getConfig() {
     ascFacilityId: process.env.ASC_FACILITY_ID,
     countryCode: process.env.COUNTRY_CODE,
     maxDate: process.env.MAX_DATE,
+    consulateWeekdays: parseWeekdays(process.env.CONSULATE_WEEKDAYS, 'CONSULATE_WEEKDAYS'),
+    ascWeekdays: parseWeekdays(process.env.ASC_WEEKDAYS, 'ASC_WEEKDAYS'),
     refreshDelay: Number(process.env.REFRESH_DELAY || 3)
   };
 
@@ -19,6 +34,11 @@ export function getConfig() {
 }
 
 function validateConfig(config) {
+  if (config.ascWeekdays && !config.ascFacilityId) {
+    console.error('ASC_FACILITY_ID is required when ASC_WEEKDAYS restricts days');
+    process.exit(1);
+  }
+
   const required = ['email', 'password', 'scheduleId', 'facilityId', 'countryCode'];
   const missing = required.filter(key => !config[key]);
 
