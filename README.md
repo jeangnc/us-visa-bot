@@ -173,6 +173,7 @@ The site has no published rate limit, but too many requests or logins in a short
 - **Cause:** every run of the bot (including `--dry-run`) and every debugging script logs in again, and manual page refreshes also count. In our case, about 8 logins within 10 minutes (several dry runs and debugging scripts) triggered it right away. Polling alone also adds up: community reports mention empty lists after ~48 requests, or after ~3 hours of polling every 60 seconds.
 - **Duration:** there is no official policy. Community reports consistently mention **about 5 hours**. Some tools simply sleep 5 hours when the list is empty, others retry after 1 hour.
 - **Automatic recovery:** after three consecutive empty interview-date lists, the bot pauses for one hour, then logs in again and starts a fresh count. A nonempty response resets the streak even if its dates fail your filters. Empty lists can also mean genuine unavailability; this is a conservative polling policy, not proof of a ban or a guarantee of recovery.
+- **During the pause:** no availability polling, booking, or login occurs until the full hour elapses. Restarting creates a fresh session without accumulating recursive command promises, and preserves the current booking, effective date ceiling, and POST backoff. Empty ASC availability does not count toward the interview-date streak.
 - **What to do:** stop the bot (Ctrl+C), do not keep refreshing the site, open the reschedule page once after a few hours, and restart the bot only when dates show up again. Polling through the ban returns nothing and may extend it.
 - **Prevention:** do not run several dry runs, restarts or debugging scripts back to back; test once and leave it running. Prefer a longer `REFRESH_DELAY`: a steady, slower poll over the whole day catches more cancellations than a fast burst followed by hours of soft ban.
 
@@ -239,6 +240,8 @@ npm test
 ```
 
 The tests run offline against stubbed clients and HTTP fixtures, with unmocked requests blocked. Date/time boundary tests use controlled clocks and timezones; no real appointments or credentials are needed.
+
+The empty-list regressions run the real monitoring command with stubbed requests and controlled timers: they check the third-response threshold, all 3,600 seconds without requests, a fresh login/count, and preserved booking constraints. A repeated-cooldown test also checks that the pending command lifecycle remains bounded.
 
 ## Contributing
 

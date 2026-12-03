@@ -12,5 +12,7 @@ Before editing or reviewing date selection, booking, confirmation, or retry beha
 - Skip forbidden ASC dates without time requests, but keep trying later allowed ASC dates when the first has no times. Never resolve a merge by restoring the old first-date-only search or dropping #56's confirmation/backoff guards.
 - Restricted ASC weekdays require `ASC_FACILITY_ID`; invalid or silently ignored restrictions must fail before login.
 - Verify the actual consulate date/time and configured ASC date/time together, including the pre-POST readability guard. Reject failed HTTP responses and missing, malformed, conflicting, or mismatched required slots; do not turn a date-only match into paired success.
+- For cooldown/re-login changes, test the real command loop with controlled timers: no pause before the third empty interview response, no requests throughout the full hour, a fresh session/count, and preserved booking constraints. Filtered dates and ASC-only unavailability must not trigger the empty-interview policy.
+- Keep repeated session recovery bounded; do not replace the retry loop with recursively pending `botCommand` calls. State the difference between a conservative polling policy and evidence of a live rate limit.
 - Run the affected tests and `npm run lint`. Report any pre-existing failures separately rather than weakening checks.
 - CI requires manual authorization; do not dispatch it or change a PR's approval state as part of a code fix unless explicitly requested.

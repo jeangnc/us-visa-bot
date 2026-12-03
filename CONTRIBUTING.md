@@ -15,12 +15,14 @@ These are behavior requirements for contributors and human/AI reviewers, not opt
 9. Keep consulate and configured ASC appointments together. Missing ASC availability must not produce a partial submission; try the remaining returned ASC days before giving up.
 10. Tests must be offline and contain no real account data. Synthetic HTML proves parser behavior, not live support in another country. Do not add a guessed fallback that interprets missing selectors as success.
 11. Interview and ASC weekday restrictions are independent and optional. Compute the weekday from the site's `YYYY-MM-DD` calendar date in UTC, independently of the host timezone. Weekdays never relax other date boundaries or #56's booking safeguards. Recheck the interview weekday before time lookups/POST; skip forbidden ASC dates without time requests, and continue through later allowed dates when one has no times. Invalid weekday configuration must stop before login; restricted ASC weekdays without `ASC_FACILITY_ID` are invalid rather than silently ignored.
+12. Count consecutive empty interview-date responses before applying date or weekday filters. Nonempty responses reset the count even if every candidate is rejected; empty ASC availability does not increment it. The third consecutive empty response pauses all network work for 3,600 seconds, then starts a fresh authenticated session and count. Repeated recovery must use a bounded command lifecycle, not recursive pending invocations, and preserve the current booking, effective maximum, and POST backoff.
 
 Every booking/date/retry change should preserve these invariants and add a focused regression for the specific failure being changed. For the owner-review cases, run:
 
 ```bash
 node --import ./test/setup.js --test --test-timeout=30000 --test-name-pattern="owner review:" "test/*.test.js"
 node --import ./test/setup.js --test --test-timeout=30000 --test-name-pattern="weekday review:|slot confirmation:" "test/*.test.js"
+node --import ./test/setup.js --test --test-timeout=30000 --test-name-pattern="empty-list review:" "test/*.test.js"
 ```
 
 Also run the full relevant suites and lint before pushing. For new confirmation layouts, require sanitized representative HTML, a positive parsing test, and a missing-markup negative test. Never validate a change by making a real booking.
