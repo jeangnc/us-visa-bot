@@ -1,0 +1,141 @@
+name: CI
+
+run-name: 'Authorized CI for PR #${{ inputs.pull_request }}'
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Open, non-draft pull request number
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ inputs.pull_request }}
+  cancel-in-progress: true
+
+jobs:
+  authorize:
+    name: Authorize PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    outputs:
+      pull_request: ${{ steps.authorize.outputs.pull_request }}
+      head_sha: ${{ steps.authorize.outputs.head_sha }}
+    steps:
+      - name: Check out trusted workflow code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Authorize the current non-draft PR commit
+        id: authorize
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ inputs.pull_request }}
+        with:
+          script: |
+            const { authorizeCi } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/ci-policy.js`);
+            const approved = await authorizeCi({
+              github,
+              context,
+              actor: process.env.GITHUB_TRIGGERING_ACTOR || context.actor,
+              pullRequestNumber: process.env.PR_NUMBER
+            });
+            core.setOutput('pull_request', approved.number);
+            core.setOutput('head_sha', approved.sha);
+
+  checks:
+    name: Checks (Node ${{ matrix.node }}, ${{ matrix.os }})
+    needs: authorize
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+        os: [ubuntu-latest]
+        include:
+          - node: 24
+            os: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize.outputs.head_sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          # A manually checked-out PR must not populate default-branch caches.
+          package-manager-cache: false
+      - name: Install locked dependencies without lifecycle scripts
+        run: npm ci --ignore-scripts
+      - name: Lint JavaScript
+        run: npm run lint
+      - name: Run offline regression tests with coverage
+        run: npm run test:ci
+
+  dependencies:
+    name: Dependency audit
+    needs: authorize
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.authorize.outputs.head_sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Reject high and critical dependency vulnerabilities
+        run: npm audit --package-lock-only --audit-level=high
+
+  ci:
+    name: Publish CI result
+    if: ${{ always() && needs.authorize.result == 'success' }}
+    needs: [authorize, checks, dependencies]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Check out trusted workflow code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Publish the result only for the authorized commit
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ needs.authorize.outputs.pull_request }}
+          HEAD_SHA: ${{ needs.authorize.outputs.head_sha }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          DEPENDENCIES_RESULT: ${{ needs.dependencies.result }}
+        with:
+          script: |
+            const { completeCi } = await import(`${process.env.GITHUB_WORKSPACE}/.github/scripts/ci-policy.js`);
+            await completeCi({
+              github,
+              context,
+              pullRequestNumber: process.env.PR_NUMBER,
+              headSha: process.env.HEAD_SHA,
+              results: {
+                checks: process.env.CHECKS_RESULT,
+                dependencies: process.env.DEPENDENCIES_RESULT
+              }
+            });

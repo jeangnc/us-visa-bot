@@ -15,6 +15,7 @@ program
   .option('-t, --target <date>', 'target date to stop at')
   .option('-m, --min <date>', 'minimum date acceptable')
   .option('--max <date>', 'latest date acceptable (overrides MAX_DATE)')
+  .option('--month-step-down', 'require at least one calendar month of improvement per booking')
   .option('--dry-run', 'only log what would be booked without actually booking')
   .action(botCommand);
 
@@ -24,6 +25,7 @@ program
   .option('-t, --target <date>', 'target date to stop at')
   .option('-m, --min <date>', 'minimum date acceptable')
   .option('--max <date>', 'latest date acceptable (overrides MAX_DATE)')
+  .option('--month-step-down', 'require at least one calendar month of improvement per booking')
   .option('--dry-run', 'only log what would be booked without actually booking')
   .action(botCommand);
 

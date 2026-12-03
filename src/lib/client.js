@@ -1,8 +1,13 @@
 import fetch from "node-fetch";
 import cheerio from 'cheerio';
 import { writeFile } from 'node:fs/promises';
-import { log } from './utils.js';
+import { log, parseDate } from './utils.js';
 import { getBaseUri } from './config.js';
+
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december'
+];
 
 // Common headers
 const COMMON_HEADERS = {
@@ -11,6 +16,8 @@ const COMMON_HEADERS = {
   'Connection': 'keep-alive',
   'Cache-Control': 'no-store'
 };
+
+export class BookingSubmissionError extends Error {}
 
 export class VisaHttpClient {
   constructor(countryCode, email, password) {
@@ -56,24 +63,50 @@ export class VisaHttpClient {
       .then(data => data['business_times'][0] || data['available_times'][0]);
   }
 
-  // "You have N remaining attempt(s)" from the scheduling limit warning; null when the account has no limit
+  // Only a complete, recognized form without a warning establishes the no-counter flow.
   async remainingAttempts(headers, scheduleId) {
-    const { $ } = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers)
-      .then(response => this._loadPage(response));
-    const match = $('body').text().match(/You have (\d+) remaining attempt/);
-    return match ? Number(match[1]) : null;
+    const response = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers);
+    if (!response.ok) {
+      log(`remaining-attempt counter is unreadable: HTTP ${response.status}`);
+      return { kind: 'unknown' };
+    }
+    const { $ } = await this._loadPage(response);
+    const text = $('body').text();
+    const match = text.match(/You have (\d+) remaining attempt/);
+    if (match) return { kind: 'limited', remaining: Number(match[1]) };
+
+    const form = $('#appointment-form');
+    if (!/remaining attempt/i.test(text) &&
+        form.find('#appointments_consulate_appointment_facility_id').length &&
+        form.find('input[name="authenticity_token"]').val() &&
+        form.find('#appointments_submit').length) {
+      return { kind: 'unlimited' };
+    }
+
+    log('remaining-attempt counter is unreadable on this page');
+    return { kind: 'unknown' };
   }
 
-  // e.g. "Consular Appointment: 4 March, 2027, 07:30 ..." as shown on the group page
+  // Return recognized slots as ISO dates, 24-hour times, and normalized display text.
   async currentAppointment(headers, scheduleId) {
-    const actions = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/continue_actions`, headers)
-      .then(response => this._loadPage(response));
+    const actionsResponse = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/continue_actions`, headers);
+    if (!actionsResponse.ok) {
+      log(`appointment actions are unreadable: HTTP ${actionsResponse.status}`);
+      return null;
+    }
+    const actions = await this._loadPage(actionsResponse);
     const groupHref = actions.$('a[href*="/groups/"]').attr('href');
-    if (!groupHref) return '';
+    if (!groupHref) return null;
 
-    const { $ } = await this._anonymousRequest(new URL(groupHref, this.baseUri).href, actions.headers)
-      .then(response => this._loadPage(response));
-    return $('.consular-appt').first().text().replace(/\s+/g, ' ').trim();
+    const response = await this._anonymousRequest(new URL(groupHref, this.baseUri).href, actions.headers);
+    if (!response.ok) {
+      log(`appointment details are unreadable: HTTP ${response.status}`);
+      return null;
+    }
+    const { $ } = await this._loadPage(response);
+    const consulate = this._appointmentSlot($, '.consular-appt');
+    if (!consulate) return null;
+    return { consulate, asc: this._appointmentSlot($, '.asc-appt') };
   }
 
   // Returns true when the form was submitted (or would be, in dry-run); confirmation is up to the caller
@@ -122,10 +155,24 @@ export class VisaHttpClient {
       return true;
     }
 
-    const res = await this._submitFormWithRedirect(url, page.headers, bookingData);
-    // The site's response is the only record of why a booking was not applied
-    await writeFile('last-booking-response.html', await res.text());
-    log(`booking response: ${res.status} ${res.url} (saved to last-booking-response.html)`);
+    let res, html;
+    try {
+      res = await this._submitFormWithRedirect(url, page.headers, bookingData);
+      html = await res.text();
+    } catch (cause) {
+      throw new BookingSubmissionError(
+        `Booking submission outcome is uncertain (${cause.message}). Check the site manually before restarting.`,
+        { cause }
+      );
+    }
+
+    log(`booking response: ${res.status} ${res.url}`);
+    try {
+      await writeFile('last-booking-response.html', html);
+      log('saved booking response to last-booking-response.html');
+    } catch (err) {
+      log(`could not save last-booking-response.html (${err.message}); continuing to booking verification`);
+    }
     return true;
   }
 
@@ -200,6 +247,42 @@ export class VisaHttpClient {
         "Referrer-Policy": "strict-origin-when-cross-origin"
       }
     };
+  }
+
+  _appointmentSlot($, selector) {
+    const elements = $(selector).toArray();
+    if (elements.length === 0) return null;
+
+    let result = null;
+    for (const element of elements) {
+      const card = $(element).clone();
+      card.find('br').replaceWith(' ');
+      const text = card.text().replace(/\s+/g, ' ').trim();
+      const matches = [...text.matchAll(/\b(\d{1,2}) ([A-Za-z]+), (\d{4}), ((?:[01]\d|2[0-3]):[0-5]\d)(?=$|[\s,])(?!\s*[ap]\.?m\.?\b)/gi)];
+      const match = matches[0];
+      const month = match ? MONTHS.indexOf(match[2].toLowerCase()) : -1;
+      if (matches.length !== 1 || month < 0) {
+        log(`unreadable appointment date/time in ${selector}`);
+        return null;
+      }
+
+      const date = `${match[3]}-${String(month + 1).padStart(2, '0')}-${match[1].padStart(2, '0')}`;
+      try {
+        parseDate(date, 'Appointment date');
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        log(err.message);
+        return null;
+      }
+
+      const slot = { date, time: match[4], text };
+      if (result && result.text !== slot.text) {
+        log(`conflicting appointment cards in ${selector}`);
+        return null;
+      }
+      result = slot;
+    }
+    return result;
   }
 
   _extractRelevantCookies(res) {
