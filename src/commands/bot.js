@@ -59,6 +59,7 @@ export async function botCommand(options) {
       today.setHours(0, 0, 0, 0);
       if (maxDate && new Date(maxDate + 'T00:00:00').getTime() < today.getTime()) {
         log(`Max date ${maxDate} has passed, nothing left to look for. Stopping.`);
+        await bot.notify('Visa bot stopped: max date has passed', `Max date ${maxDate} has passed, so there is nothing left to look for.`);
         process.exit(0);
       }
 
@@ -99,6 +100,7 @@ export async function botCommand(options) {
   } catch (err) {
     if (err instanceof BookingSubmissionError) {
       log(err.message);
+      await bot.notifyCheckSite('Action required: visa booking could not be confirmed', err.message);
       process.exit(1);
     }
 

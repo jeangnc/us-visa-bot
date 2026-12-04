@@ -1,5 +1,6 @@
 import { VisaHttpClient } from './client.js';
-import { WEEKDAYS } from './config.js';
+import { WEEKDAYS, getAppointmentUrl } from './config.js';
+import { notify } from './notify.js';
 import { log, parseDate, parseMaxDate } from './utils.js';
 
 // Based on https://github.com/jeangnc/us-visa-bot/issues/51: a hard ceiling so limited
@@ -30,6 +31,16 @@ export class Bot {
     this.dryRun = options.dryRun || false;
     this.bookingRetryAfter = options.bookingRetryAfter || 0;
     this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password);
+    // Replaceable in tests, like client
+    this.notify = (subject, text) => notify(this.config, subject, text);
+  }
+
+  // Emails before a stop that needs the user to look at the site; a failed email never prevents the stop
+  async notifyCheckSite(subject, reason) {
+    await this.notify(
+      subject,
+      `${reason}\n\nThe bot stopped. Check your appointment before restarting: ${getAppointmentUrl(this.config)}`
+    );
   }
 
   async initialize() {
@@ -130,6 +141,10 @@ export class Bot {
     const appointmentBefore = this.dryRun ? null : await this.client.currentAppointment(sessionHeaders, scheduleId);
     if (!this.dryRun && !isReadableAppointment(appointmentBefore, Boolean(asc))) {
       log('Cannot read the existing appointment with this page layout; not posting. Check the site manually before restarting.');
+      await this.notifyCheckSite(
+        'Action required: visa bot stopped before booking',
+        `The bot found ${summary} but could not read your existing appointment, so it did not submit anything.`
+      );
       process.exit(1);
     }
 
@@ -152,13 +167,23 @@ export class Bot {
       attemptsAfter = await this.client.remainingAttempts(sessionHeaders, scheduleId);
     } catch (err) {
       log(`could not verify booking ${summary} (${err.message}). Check the site manually before restarting.`);
+      await this.notifyCheckSite(
+        'Action required: visa booking could not be confirmed',
+        `The bot submitted ${summary} but could not read the result (${err.message}).`
+      );
       process.exit(1);
     }
 
     if (isReadableAppointment(appointment, Boolean(asc)) &&
         matchesSlot(appointment.consulate, { date, time }) &&
         (!asc || matchesSlot(appointment.asc, asc))) {
-      log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
+      const attemptsLeft = attemptsAfter.remaining ?? attemptsAfter.kind;
+      log(`booked ${summary} (attempts left: ${attemptsLeft})`);
+      await this.notify(
+        `Action required: visa appointment booked for ${summary}`,
+        `The bot booked ${summary} and the site confirms it.\nReschedule attempts left: ${attemptsLeft}\n\n` +
+        `Check it and print the confirmation: ${getAppointmentUrl(this.config)}`
+      );
       return true;
     }
 
@@ -170,6 +195,10 @@ export class Bot {
       (appointment.asc?.text ?? null) === (appointmentBefore.asc?.text ?? null);
     if (!unchanged || (!sameLimit && !noLimit)) {
       log(`booking NOT confirmed for ${summary}: appointment changed or is unreadable, attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
+      await this.notifyCheckSite(
+        'Action required: visa booking could not be confirmed',
+        `The bot submitted ${summary}, but the site does not show it and the appointment or attempt counter changed or could not be read.`
+      );
       process.exit(1);
     }
 

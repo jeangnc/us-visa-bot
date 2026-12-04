@@ -15,7 +15,13 @@ const emptyConfig = {
   MAX_DATE: '',
   CONSULATE_WEEKDAYS: '',
   ASC_WEEKDAYS: '',
-  REFRESH_DELAY: ''
+  REFRESH_DELAY: '',
+  NOTIFY_EMAIL: '',
+  NOTIFY_FROM: '',
+  SMTP_HOST: '',
+  SMTP_PORT: '',
+  SMTP_USER: '',
+  SMTP_PASS: ''
 };
 
 function runNode(args, env = {}) {
@@ -84,7 +90,39 @@ for (const refreshDelay of ['', '10']) {
       maxDate: '2030-06-30',
       consulateWeekdays: [1, 3],
       ascWeekdays: [5],
-      refreshDelay: refreshDelay ? 10 : 3
+      refreshDelay: refreshDelay ? 10 : 3,
+      smtp: { host: 'smtp.gmail.com', port: 587 }
     });
   });
 }
+
+test('configuration loads optional email notification settings', () => {
+  const result = runNode([
+    '--input-type=module',
+    '--eval',
+    `import { getConfig } from ${JSON.stringify(configUrl.href)}; console.log(JSON.stringify(getConfig()));`
+  ], {
+    EMAIL: 'ci@example.invalid',
+    PASSWORD: 'fake-password',
+    SCHEDULE_ID: '123',
+    FACILITY_ID: '456',
+    COUNTRY_CODE: 'test',
+    NOTIFY_EMAIL: 'to@example.invalid',
+    NOTIFY_FROM: 'Visa Bot <from@example.invalid>',
+    SMTP_HOST: 'smtp.example.invalid',
+    SMTP_PORT: '465',
+    SMTP_USER: 'from@example.invalid',
+    SMTP_PASS: 'fake-app-password'
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  const config = JSON.parse(result.stdout);
+  assert.equal(config.notifyEmail, 'to@example.invalid');
+  assert.equal(config.notifyFrom, 'Visa Bot <from@example.invalid>');
+  assert.deepEqual(config.smtp, {
+    host: 'smtp.example.invalid',
+    port: 465,
+    user: 'from@example.invalid',
+    pass: 'fake-app-password'
+  });
+});

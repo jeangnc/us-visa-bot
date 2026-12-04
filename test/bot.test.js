@@ -8,6 +8,8 @@ import { Response } from 'node-fetch';
 import { Bot, nextMaxDate } from '../src/lib/bot.js';
 import { VisaHttpClient } from '../src/lib/client.js';
 import { parseWeekdays } from '../src/lib/config.js';
+import nodemailer from 'nodemailer';
+import { notify } from '../src/lib/notify.js';
 
 const config = { scheduleId: '1', facilityId: '56', ascFacilityId: '60', countryCode: 'br' };
 const APPLIED = 'Consular Appointment: 10 November, 2026, 08:30 São Paulo - SP local time';
@@ -149,6 +151,9 @@ function runCommand(script, cwd, env = {}) {
       MAX_DATE: '',
       CONSULATE_WEEKDAYS: 'all',
       ASC_WEEKDAYS: 'all',
+      NOTIFY_EMAIL: '',
+      SMTP_USER: '',
+      SMTP_PASS: '',
       ...env
     },
     encoding: 'utf8',
@@ -232,6 +237,125 @@ test('stops when the result cannot be verified', async (t) => {
   stubExit(t);
   const { bot } = makeBot({ appointment: new Error('socket hang up') });
   await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+});
+
+const captureEmails = (bot) => {
+  const sent = [];
+  bot.notify = async (subject, text) => { sent.push({ subject, text }); return true; };
+  return sent;
+};
+const ACCOUNT_URL = /https:\/\/ais\.usvisa-info\.com\/en-br\/niv\/schedule\/1\/continue_actions/;
+const smtpConfig = {
+  notifyEmail: 'to@example.invalid',
+  smtp: { host: 'smtp.example.invalid', port: 587, user: 'from@example.invalid', pass: 'fake-app-password' }
+};
+
+test('email: a confirmed booking is emailed with the attempts left and the account link', async () => {
+  const { bot } = makeBot();
+  const sent = captureEmails(bot);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), true);
+  assert.deepEqual(sent.map(e => e.subject), ['Action required: visa appointment booked for 2026-11-10 08:30 + ASC 2026-10-27 08:30']);
+  assert.match(sent[0].text, /attempts left: 2/);
+  assert.match(sent[0].text, ACCOUNT_URL);
+});
+
+test('email: sent before stopping on an unconfirmed booking', async (t) => {
+  stubExit(t);
+  const { bot } = makeBot({ appointment: UNCHANGED, attempts: [3, 2] });
+  const sent = captureEmails(bot);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+  assert.deepEqual(sent.map(e => e.subject), ['Action required: visa booking could not be confirmed']);
+  assert.match(sent[0].text, ACCOUNT_URL);
+});
+
+test('email: sent before stopping when the result cannot be verified', async (t) => {
+  stubExit(t);
+  const { bot } = makeBot({ appointment: new Error('socket hang up') });
+  const sent = captureEmails(bot);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+  assert.deepEqual(sent.map(e => e.subject), ['Action required: visa booking could not be confirmed']);
+  assert.match(sent[0].text, /socket hang up/);
+});
+
+test('email: sent before stopping when the existing appointment cannot be read, and nothing is posted', async (t) => {
+  stubExit(t);
+  const { bot, booked } = makeBot({ previousAppointment: '' });
+  const sent = captureEmails(bot);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /exit 1/);
+  assert.equal(booked.length, 0);
+  assert.deepEqual(sent.map(e => e.subject), ['Action required: visa bot stopped before booking']);
+});
+
+test('email: none when the slot was taken and no attempt was spent', async () => {
+  const { bot } = makeBot({ appointment: UNCHANGED, attempts: [3, 3] });
+  const sent = captureEmails(bot);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), false);
+  assert.equal(sent.length, 0);
+});
+
+test('email: none for a dry run', async () => {
+  const { bot } = makeBot();
+  bot.dryRun = true;
+  const sent = captureEmails(bot);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), true);
+  assert.equal(sent.length, 0);
+});
+
+test('email: skipped without contacting a server when SMTP is not configured', async (t) => {
+  const createTransport = t.mock.method(nodemailer, 'createTransport', () => { throw new Error('must not be called'); });
+  assert.equal(await notify(config, 'subject', 'text'), false);
+  assert.equal(await notify({ ...smtpConfig, notifyEmail: undefined }, 'subject', 'text'), false);
+  assert.equal(createTransport.mock.callCount(), 0);
+});
+
+test('email: sends through the configured SMTP account', async (t) => {
+  const mails = [];
+  const createTransport = t.mock.method(nodemailer, 'createTransport', () => ({ sendMail: async (mail) => { mails.push(mail); } }));
+  assert.equal(await notify(smtpConfig, 'subject', 'text'), true);
+  assert.deepEqual(createTransport.mock.calls[0].arguments[0], {
+    host: 'smtp.example.invalid', port: 587, secure: false, auth: { user: 'from@example.invalid', pass: 'fake-app-password' }
+  });
+  assert.deepEqual(mails, [{ from: 'from@example.invalid', to: 'to@example.invalid', subject: 'subject', text: 'text' }]);
+  await notify({ ...smtpConfig, smtp: { ...smtpConfig.smtp, port: 465 } }, 'subject', 'text');
+  assert.equal(createTransport.mock.calls[1].arguments[0].secure, true);
+});
+
+test('email: a failed send is logged and never throws', async (t) => {
+  t.mock.method(nodemailer, 'createTransport', () => ({ sendMail: async () => { throw new Error('auth failed'); } }));
+  assert.equal(await notify(smtpConfig, 'subject', 'text'), false);
+});
+
+test('email: a failed send cannot turn a stop into a retry', async (t) => {
+  stubExit(t);
+  t.mock.method(nodemailer, 'createTransport', () => ({ sendMail: async () => { throw new Error('auth failed'); } }));
+  const { bot, booked } = makeBot({ appointment: UNCHANGED, attempts: [3, 2], overrides: smtpConfig });
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+  assert.equal(booked.length, 1);
+});
+
+test('email: sent before stopping when the max date has passed', () => {
+  const result = runCommand(`
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => { throw new Error('must not check'); };
+    await botCommand({ current: '2036-03-04', max: '2020-01-01' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /email not configured, skipping notification: Visa bot stopped: max date has passed/);
+});
+
+test('email: sent before stopping on an uncertain booking submission', () => {
+  const result = runCommand(`
+    import { BookingSubmissionError } from ${JSON.stringify(new URL('../src/lib/client.js', import.meta.url).href)};
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => ['2035-11-10'];
+    VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
+    VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
+    VisaHttpClient.prototype.currentAppointment = async () => fixtureAppointment('Consular Appointment: 4 March, 2036, 07:30');
+    VisaHttpClient.prototype.book = async () => { throw new BookingSubmissionError('Booking submission outcome is uncertain (socket hang up).'); };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /email not configured, skipping notification: Action required: visa booking could not be confirmed/);
 });
 
 const page = (html, session) => new Response(

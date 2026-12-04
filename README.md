@@ -13,6 +13,7 @@ An automated bot that monitors and reschedules US visa interview appointments to
 - 🧮 Protects limited reschedule attempts (max date + stop on unconfirmed booking)
 - 🚨 Exits successfully when target date is reached
 - 📊 Detailed logging with timestamps
+- 📧 Optional email notifications for bookings and stops
 - 🔐 Secure authentication with environment variables
 
 ## How It Works
@@ -80,6 +81,39 @@ See [.env.example](.env.example) for a commented template.
    [...document.querySelectorAll('select[id$="facility_id"] option')].map(o=>`${o.parentElement.id} = ${o.value} (${o.text})`).join('\n')
    ```
 3. The `consulate_appointment` line for your city is `FACILITY_ID`; the `asc_appointment` line (if any) is `ASC_FACILITY_ID`.
+
+### Email Notifications (optional)
+
+The bot can email you when:
+
+- a booking is **confirmed** on the site (with the reschedule attempts left)
+- the bot **stops because the outcome is unclear** (a booking it can't confirm, or an existing appointment it can't read), so you can check the site before restarting
+- the **max date has passed** and the bot stops
+
+Add an SMTP account to `.env`:
+
+```env
+NOTIFY_EMAIL=you@example.com
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USER=you@gmail.com
+SMTP_PASS=your_app_password
+```
+
+| Variable | Description |
+|----------|-------------|
+| `NOTIFY_EMAIL` | Where notifications are sent |
+| `SMTP_HOST` / `SMTP_PORT` | Your mail server. Defaults to `smtp.gmail.com` / `587`; port `465` uses TLS from the start |
+| `SMTP_USER` / `SMTP_PASS` | Your SMTP login. For Gmail, use an [app password](https://myaccount.google.com/apppasswords) (needs 2-Step Verification), not your normal password |
+| `NOTIFY_FROM` | Optional sender, defaults to `SMTP_USER` |
+
+Check the settings with a test email:
+
+```bash
+npm run test-email
+```
+
+Without these variables the bot runs exactly as before and only logs that email is not configured. A failed email is logged and never changes what the bot does: it still stops or keeps monitoring exactly as it would without email. Dry runs never send a booking email.
 
 ## Usage
 

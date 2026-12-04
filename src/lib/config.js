@@ -26,7 +26,15 @@ export function getConfig() {
     maxDate: process.env.MAX_DATE,
     consulateWeekdays: parseWeekdays(process.env.CONSULATE_WEEKDAYS, 'CONSULATE_WEEKDAYS'),
     ascWeekdays: parseWeekdays(process.env.ASC_WEEKDAYS, 'ASC_WEEKDAYS'),
-    refreshDelay: Number(process.env.REFRESH_DELAY || 3)
+    refreshDelay: Number(process.env.REFRESH_DELAY || 3),
+    notifyEmail: process.env.NOTIFY_EMAIL || undefined,
+    notifyFrom: process.env.NOTIFY_FROM || undefined,
+    smtp: {
+      host: process.env.SMTP_HOST || 'smtp.gmail.com',
+      port: Number(process.env.SMTP_PORT || 587),
+      user: process.env.SMTP_USER || undefined,
+      pass: process.env.SMTP_PASS || undefined
+    }
   };
 
   validateConfig(config);
@@ -46,6 +54,10 @@ function validateConfig(config) {
     console.error(`Missing required environment variables: ${missing.map(k => k.replace(/[A-Z]/g, c => '_' + c).toUpperCase()).join(', ')}`);
     process.exit(1);
   }
+}
+
+export function getAppointmentUrl(config) {
+  return `${getBaseUri(config.countryCode)}/schedule/${config.scheduleId}/continue_actions`;
 }
 
 export function getBaseUri(countryCode) {
