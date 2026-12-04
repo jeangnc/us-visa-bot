@@ -14,7 +14,7 @@
   "author": "Jean Carlos Gonçalves",
   "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {
-    "cheerio": "^1.0.0-rc.12",
+    "cheerio": "^1.2.0",
     "commander": "^15.1.0",
     "dotenv": "^16.4.7",
     "node-fetch": "^3.3.2"

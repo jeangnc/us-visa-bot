@@ -1,5 +1,5 @@
 import fetch from "node-fetch";
-import cheerio from 'cheerio';
+import * as cheerio from 'cheerio';
 import { writeFile } from 'node:fs/promises';
 import { log, parseDate } from './utils.js';
 import { getBaseUri } from './config.js';
