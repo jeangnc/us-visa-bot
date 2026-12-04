@@ -4,12 +4,19 @@ import { getConfig, WEEKDAYS } from '../lib/config.js';
 import { log, sleep, isSocketHangupError, parseDate } from '../lib/utils.js';
 
 const COOLDOWN = 3600; // 1 hour in seconds
-const EMPTY_LIST_LIMIT = 3;
+const SESSION_RETRY_DELAY = 30;
+const MAX_SESSION_RETRY_DELAY = 300;
 
 export async function botCommand(options) {
+  let sessionRetryDelay = SESSION_RETRY_DELAY;
   while (true) {
     const config = getConfig();
-    const bot = new Bot(config, { dryRun: options.dryRun, bookingRetryAfter: options.bookingRetryAfter });
+    const bot = new Bot(config, {
+      dryRun: options.dryRun,
+      bookingRetryAfter: options.bookingRetryAfter,
+      emptyStreak: options.emptyStreak,
+      emptySince: options.emptySince
+    });
     let currentBookedDate = options.current;
     const targetDate = options.target;
     const minDate = options.min;
@@ -70,10 +77,12 @@ export async function botCommand(options) {
           minDate,
           maxDate
         );
+        sessionRetryDelay = SESSION_RETRY_DELAY;
 
-        if (bot.emptyStreak >= EMPTY_LIST_LIMIT) {
-          log(`${bot.emptyStreak} empty date lists in a row; possible rate limiting. Trying again after ${COOLDOWN} seconds...`);
+        if (bot.isLikelyRateLimited()) {
+          log(`${bot.emptyStreak} empty date lists spanning at least 5 minutes; possible rate limiting. Trying again after ${COOLDOWN} seconds...`);
           await sleep(COOLDOWN);
+          options = { ...options, emptyStreak: 0, emptySince: null };
           break;
         }
 
@@ -113,8 +122,13 @@ export async function botCommand(options) {
       if (isSocketHangupError(err)) {
         log(`Socket hangup error: ${err.message}. Trying again after ${COOLDOWN} seconds...`);
         await sleep(COOLDOWN);
+        options = { ...options, emptyStreak: 0, emptySince: null };
+        sessionRetryDelay = SESSION_RETRY_DELAY;
       } else {
-        log(`Session/authentication error: ${err.message}. Retrying immediately...`);
+        options = { ...options, emptyStreak: bot.emptyStreak, emptySince: bot.emptySince };
+        log(`Session/authentication error: ${err.message}. Trying again after ${sessionRetryDelay} seconds...`);
+        await sleep(sessionRetryDelay);
+        sessionRetryDelay = Math.min(sessionRetryDelay * 2, MAX_SESSION_RETRY_DELAY);
       }
     }
   }

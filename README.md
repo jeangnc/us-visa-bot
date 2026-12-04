@@ -172,24 +172,13 @@ The site has no published rate limit, but too many requests or logins in a short
 - **Symptom:** the date list comes back empty (`no dates available`) even though dates existed minutes before. In the browser, the reschedule page shows a red message saying there are no appointments at the selected location *or the system is busy* (in Portuguese: "Não há agendamentos disponíveis no local selecionado ou o sistema está ocupado"). The account itself is not locked, and you can still log in.
 - **Cause:** every run of the bot (including `--dry-run`) and every debugging script logs in again, and manual page refreshes also count. In our case, about 8 logins within 10 minutes (several dry runs and debugging scripts) triggered it right away. Polling alone also adds up: community reports mention empty lists after ~48 requests, or after ~3 hours of polling every 60 seconds.
 - **Duration:** there is no official policy. Community reports consistently mention **about 5 hours**. Some tools simply sleep 5 hours when the list is empty, others retry after 1 hour.
-- **Automatic recovery:** after three consecutive empty interview-date lists, the bot pauses for one hour, then logs in again and starts a fresh count. A nonempty response resets the streak even if its dates fail your filters. Empty lists can also mean genuine unavailability; this is a conservative polling policy, not proof of a ban or a guarantee of recovery.
+- **Automatic recovery:** once at least three empty interview-date responses span at least five minutes, the bot pauses for one hour, then logs in again and starts a fresh count. Three rapid empty responses do not trigger the pause. A nonempty response resets both the streak and its time window even if its dates fail your filters. Empty lists can also mean genuine unavailability; this is a conservative polling policy, not proof of a ban or a guarantee of recovery.
 - **During the pause:** no availability polling, booking, or login occurs until the full hour elapses. Restarting creates a fresh session without accumulating recursive command promises, and preserves the current booking, effective date ceiling, and POST backoff. Empty ASC availability does not count toward the interview-date streak.
+- **Session failures:** short session/authentication retries preserve the empty-list count and starting time. Repeated failures wait 30, 60, 120, 240, then at most 300 seconds before retrying. The delay resets after a successful availability read, not merely after login. Socket errors still trigger the existing one-hour cooldown. A completed one-hour pause clears the old empty history.
 - **What to do:** stop the bot (Ctrl+C), do not keep refreshing the site, open the reschedule page once after a few hours, and restart the bot only when dates show up again. Polling through the ban returns nothing and may extend it.
 - **Prevention:** do not run several dry runs, restarts or debugging scripts back to back; test once and leave it running. Prefer a longer `REFRESH_DELAY`: a steady, slower poll over the whole day catches more cancellations than a fast burst followed by hours of soft ban.
 
 Sources (community reports, not official): [gist comments on ban length and intervals](https://gist.github.com/Svision/04202d93fb32d14f00ac746879820722), [uxDaniel/visa_rescheduler#76](https://github.com/uxDaniel/visa_rescheduler/issues/76), [zangjiucheng/us_visa_scheduler](https://github.com/zangjiucheng/us_visa_scheduler).
-
-### Saving the Log
-
-Logs can contain schedule and applicant identifiers. Keep them private and remove them when no longer needed. `bot.log` is gitignored.
-
-```powershell
-npm start -- -c 2027-08-15 2>&1 | Tee-Object -FilePath bot.log -Append
-```
-
-```bash
-npm start -- -c 2027-08-15 2>&1 | tee -a bot.log
-```
 
 ## How It Behaves
 
@@ -230,7 +219,7 @@ The bot will:
 - ✅ **Verified bookings** - Stops if the site does not confirm a booking, instead of retrying blindly
 - ✅ **POST backoff** - Proven unchanged rejections wait at least five minutes before another booking submission
 - ✅ **Graceful exit** - Stops automatically when target is reached
-- ✅ **Error recovery** - Automatically retries on network errors and pauses for one hour after three consecutive empty date lists
+- ✅ **Error recovery** - Backs off session failures and pauses for one hour after at least three empty date responses spanning five minutes
 - ✅ **Secure credentials** - Uses environment variables for sensitive data
 
 ## Testing
@@ -241,7 +230,7 @@ npm test
 
 The tests run offline against stubbed clients and HTTP fixtures, with unmocked requests blocked. Date/time boundary tests use controlled clocks and timezones; no real appointments or credentials are needed.
 
-The empty-list regressions run the real monitoring command with stubbed requests and controlled timers: they check the third-response threshold, all 3,600 seconds without requests, a fresh login/count, and preserved booking constraints. A repeated-cooldown test also checks that the pending command lifecycle remains bounded.
+The empty-list regressions run the real monitoring command with stubbed requests and controlled timers: they check both the count and five-minute window, all 3,600 seconds without requests, history across short retries, a fresh count after cooldown, exponential login backoff, and preserved booking constraints. A repeated-cooldown test counts command entries across twenty cooldowns instead of depending on Node's internal promise counts.
 
 ## Contributing
 
