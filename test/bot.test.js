@@ -343,6 +343,47 @@ test('email: sent before stopping when the max date has passed', () => {
   assert.match(result.stdout, /email not configured, skipping notification: Visa bot stopped: max date has passed/);
 });
 
+test('email: warns once after five failed checks in a row and once when checks work again', () => {
+  const result = runCommand(`
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    let checks = 0;
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      checks++;
+      if (checks <= 7) throw new Error('HTTP 503 ' + checks);
+      if (checks === 10) process.exit(0);
+      return [];
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const emails = result.stdout.match(/skipping notification: .*/g) || [];
+  assert.deepEqual(emails, [
+    'skipping notification: Warning: visa bot is failing to check appointments',
+    'skipping notification: Resolved: visa bot is working again'
+  ], result.stdout);
+  const warned = result.stdout.indexOf('failing to check');
+  assert.ok(result.stdout.indexOf('HTTP 503 4') < warned, 'no warning before the fifth failure');
+  assert.ok(warned < result.stdout.indexOf('HTTP 503 5'), 'the warning comes with the fifth failure');
+});
+
+test('email: no warning for fewer than five failed checks in a row', () => {
+  const result = runCommand(`
+    globalThis.setTimeout = (callback) => queueMicrotask(callback);
+    let checks = 0;
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      checks++;
+      if (checks === 12) process.exit(0);
+      if (checks % 5 !== 0) throw new Error('HTTP 503 ' + checks);
+      return [];
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stdout, /skipping notification/);
+});
+
 test('email: sent before stopping on an uncertain booking submission', () => {
   const result = runCommand(`
     import { BookingSubmissionError } from ${JSON.stringify(new URL('../src/lib/client.js', import.meta.url).href)};

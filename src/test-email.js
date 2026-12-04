@@ -7,7 +7,7 @@ import { notify } from './lib/notify.js';
 const sent = await notify(
   getConfig(),
   'Visa bot test email',
-  'This is a test from your visa appointment bot. Booking notifications will arrive like this.'
+  'This is a test from your visa appointment bot. Booking notifications and warnings will arrive like this.'
 );
 
 process.exit(sent ? 0 : 1);

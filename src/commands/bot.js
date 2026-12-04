@@ -4,6 +4,10 @@ import { getConfig, WEEKDAYS } from '../lib/config.js';
 import { log, sleep, isSocketHangupError, parseDate } from '../lib/utils.js';
 
 const COOLDOWN = 3600; // 1 hour in seconds
+const FAILURE_ALERT_THRESHOLD = 5; // consecutive failed checks before emailing that the bot is stuck
+
+// Module level so it survives the retry/re-login recursion below
+const failures = { consecutive: 0, alerted: false };
 
 export async function botCommand(options) {
   const config = getConfig();
@@ -70,6 +74,12 @@ export async function botCommand(options) {
         maxDate
       );
 
+      failures.consecutive = 0;
+      if (failures.alerted) {
+        failures.alerted = false;
+        await bot.notify('Resolved: visa bot is working again', 'The bot is checking for appointments normally again.');
+      }
+
       if (availableDate) {
         const booked = await bot.bookAppointment(sessionHeaders, availableDate, maxDate);
         options = { ...options, bookingRetryAfter: bot.bookingRetryAfter };
@@ -102,6 +112,16 @@ export async function botCommand(options) {
       log(err.message);
       await bot.notifyCheckSite('Action required: visa booking could not be confirmed', err.message);
       process.exit(1);
+    }
+
+    failures.consecutive++;
+    if (failures.consecutive >= FAILURE_ALERT_THRESHOLD && !failures.alerted) {
+      failures.alerted = true;
+      await bot.notify(
+        'Warning: visa bot is failing to check appointments',
+        `The last ${failures.consecutive} attempts failed. Latest error: ${err.message}\n\n` +
+        'It keeps retrying. Check the login details in .env, or whether the site changed or is blocking you.'
+      );
     }
 
     if (isSocketHangupError(err)) {

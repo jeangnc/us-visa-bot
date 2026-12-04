@@ -13,7 +13,7 @@ An automated bot that monitors and reschedules US visa interview appointments to
 - 🧮 Protects limited reschedule attempts (max date + stop on unconfirmed booking)
 - 🚨 Exits successfully when target date is reached
 - 📊 Detailed logging with timestamps
-- 📧 Optional email notifications for bookings and stops
+- 📧 Optional email notifications for bookings, stops and failures
 - 🔐 Secure authentication with environment variables
 
 ## How It Works
@@ -88,6 +88,7 @@ The bot can email you when:
 
 - a booking is **confirmed** on the site (with the reschedule attempts left)
 - the bot **stops because the outcome is unclear** (a booking it can't confirm, or an existing appointment it can't read), so you can check the site before restarting
+- checks **fail 5 times in a row** (wrong password, site changes, rate limiting), and again when it **recovers**
 - the **max date has passed** and the bot stops
 
 Add an SMTP account to `.env`:
