@@ -27,17 +27,21 @@ Also run the full relevant suites and lint before pushing. For new confirmation 
 
 ## Automated checks
 
-[CI](.github/workflows/CI.yml) runs **only after manual authorization** by someone with write, maintain, or admin access. Pushes, PR updates, leaving Draft, and Dependabot updates do not start CI. There are no scheduled runs.
+[CI](.github/workflows/CI.yml) runs automatically for **every non-Draft PR targeting `main`**, including human, Dependabot, and fork PRs. Opening or reopening a PR, pushing commits, and marking it ready for review request CI automatically. No PR number or **Run workflow** action is required. There are no push or scheduled runs.
 
-To authorize a run:
+Draft PRs skip every job before allocating runners. Converting a running PR to Draft cancels the previous run for that PR and skips the new run's jobs. New commits cancel stale runs for the same PR without affecting other PRs. Skipped Draft workflow entries may still appear in Actions.
 
-1. Make sure the PR is open, targets the default branch, and is **not Draft**.
-2. Open **Actions > CI > Run workflow** and leave the default branch selected.
-3. Enter the PR number and click **Run workflow**.
+### Approving runs from external contributors
 
-A short authorization job rejects Draft/closed PRs, invalid PR numbers, unauthorized users, and dispatches from a non-default branch before starting tests or auditing. It pins the current PR head SHA, so tests cannot silently switch to newer commits. The authorized run checks Node.js 22, 24, and 26 on Linux, plus Node.js 24 on Windows.
+GitHub may put a fork PR's automatically requested run into **Awaiting approval**, depending on the repository's Actions settings. A maintainer with write access can review the workflow changes and select **Approve workflows to run** on the PR. This authorizes an existing run; it is different from manually dispatching a workflow or approving the PR for merge. See [GitHub's approval instructions](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/approve-runs-from-forks).
 
-The **CI / authorized checks** commit status stays pending until every check succeeds. The publisher rechecks the PR before reporting success: if it becomes Draft, closes, changes target, or receives a new commit during CI, the original run cannot approve it. Moving a running PR to Draft does not immediately cancel already-started jobs; cancel the run in Actions to stop consuming minutes. New commits require a new manual authorization. Another manual run for the same PR cancels an older active run.
+A repository administrator configures which external contributors require approval under **Settings > Actions > General > Fork pull request workflows from outside collaborators**. For a first-time-contributor gate, select **Require approval for first-time contributors**. This workflow does not change that repository setting, cannot guarantee its current value, and does not add a gate to every internal PR.
+
+### Checks and merge protection
+
+The workflow tests the PR merge commit on Node.js 22, 24, and 26 on Linux, plus Node.js 24 on Windows. This includes workflow/action changes proposed by the PR, unlike running only the trusted base workflow. GitHub does not start `pull_request` workflows while the PR has merge conflicts; resolve or rebase those conflicts first.
+
+The final native GitHub check is still named **CI / authorized checks** for compatibility with existing protection rules; the name no longer means manual authorization. It succeeds only if every matrix check and the dependency audit succeeded. Failed, cancelled, or skipped validation jobs cannot produce a successful final check on a non-Draft PR. New commits request new checks automatically.
 
 Run the same checks locally:
 
@@ -51,9 +55,13 @@ npm audit --package-lock-only --audit-level=high
 - ESLint rejects JavaScript errors and warnings.
 - Regression tests cover date boundaries and earliest-date selection, dry-run safety, missing time slots, booking request fields, session/CSRF handling, API/network errors, and CLI/configuration checks. Coverage is printed in the test output; it is not a completeness guarantee or a minimum-coverage gate.
 - HTTP requests in the test runner are mocked, and unmocked connections are blocked. CLI subprocess checks use help, invalid configuration, or stubbed clients with unmocked connections blocked. Tests require no credentials and never book real appointments.
-- The dependency audit checks the lockfile without installing packages. It fails on known high/critical vulnerabilities, including development dependencies. Registry failures also fail the check. Without scheduled runs, newly published advisories are not checked until someone authorizes another run.
-- [Dependabot](.github/dependabot.yml) proposes weekly npm and pinned GitHub Actions updates, but does not automatically run CI. Tests and auditing have read-only repository permissions. Only the trusted authorization/publisher jobs can write commit statuses; they never execute PR code. Actions are commit-pinned and dependency installation disables lifecycle scripts. PR jobs do not share the default branch's npm cache.
+- The dependency audit checks the lockfile without installing packages. It fails on known high/critical vulnerabilities, including development dependencies. Registry failures also fail the check. Without scheduled runs, newly published advisories are checked on the next automatic or manually authorized run.
+- [Dependabot](.github/dependabot.yml) proposes weekly npm and pinned GitHub Actions updates. They use the same automatic non-Draft checks as human PRs. Actions are commit-pinned and package-manager caching is disabled.
 
-**Repository administrator setup:** GitHub requires the workflow to exist on the default branch before manual dispatch is available. Review and validate the initial workflow PR locally; after it is merged, authorize the first run on an open, non-Draft PR. Then add a branch ruleset/protection rule requiring pull requests and the **CI / authorized checks** commit status before merging. Do not substitute a skipped workflow job for this status. Require an up-to-date branch, require review, and restrict bypasses. This manual workflow does not validate merge-queue commits. Adding a workflow alone does not prevent direct pushes or merges with failing/missing checks; these GitHub settings must be enabled separately.
+### Execution and cache safety
+
+`npm ci --ignore-scripts` blocks installation lifecycle hooks only. Lint and test commands still execute PR scripts and updated packages. All jobs use a read-only repository token, pass no repository secrets to PR code, and disable persisted checkout credentials. Native checks remove the need for a privileged status-publisher job, a personal token, or `pull_request_target`. Keep runners isolated and ephemeral. Caching remains disabled; do not introduce shared trusted caches or secrets into PR execution.
+
+**Repository administrator setup:** Configure a branch ruleset/protection rule requiring pull requests and the native **CI / authorized checks** check before merging. If the existing rule pins a status source, verify it accepts the GitHub Actions check after this migration. Require an up-to-date branch, require review, and restrict bypasses. Draft PRs cannot merge; marking them ready requests a fresh run. This workflow does not validate merge-queue commits. Adding a workflow alone does not prevent direct pushes or merges with failing/missing checks; these GitHub settings must be enabled separately.
 
 CI reduces regression risk, but it does not validate the live embassy website, prove that a booking was accepted, or exercise the full long-running monitoring and retry loop. Website/API changes, operational failures, and account-specific requirements still need careful review. Never use real credentials or appointment data in test fixtures, CI secrets, or logs.
