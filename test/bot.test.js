@@ -1335,7 +1335,10 @@ for (const monthStepDown of [false, true]) {
         posted = { date, time, asc };
         return true;
       };
-      await botCommand({ current: '2036-03-04', max: '2035-11-30', monthStepDown: ${monthStepDown} });
+      await botCommand({
+        current: '2036-03-04', max: '2035-11-30', target: '2035-11-15',
+        monthStepDown: ${monthStepDown}
+      });
     `, undefined, { ASC_FACILITY_ID: '60' });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), {
@@ -1361,4 +1364,46 @@ test('candidate review: no interview time permits fallback to the next date', as
     facility === config.facilityId && date === '2026-10-28' ? undefined : '08:30';
   assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02']), '2026-11-02');
   assert.equal(booked.length, 1);
+});
+
+for (const [description, date, maxDate, overrides, next] of [
+  ['maximum date', '2035-12-01', '2035-11-30', {}, '2035-11-10'],
+  ['weekday', '2026-10-27', undefined, { consulateWeekdays: [3] }, '2026-10-28']
+]) {
+  test(`candidate review: cached unavailable date cannot bypass the ${description} guard`, async t => {
+    const { bot, booked } = makeBot({ overrides });
+    bot.unavailableDates.set(date, Date.now() + 300000);
+    const times = t.mock.method(bot.client, 'checkAvailableTime', async () => '08:30');
+    const asc = t.mock.method(bot, 'findAscSlot', async () => null);
+    assert.equal(await bot.bookAppointment({}, date, maxDate), 'stop');
+    assert.equal(await bot.bookEarliest({}, [date, next], maxDate), null);
+    assert.equal(times.mock.callCount(), 0);
+    assert.equal(asc.mock.callCount(), 0);
+    assert.equal(booked.length, 0);
+  });
+}
+
+test('candidate review: the last candidate reports unavailable ASC and its retry deadline', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+  const { bot, booked } = makeBot();
+  t.mock.method(bot, 'findAscSlot', async () => null);
+  const logs = t.mock.method(console, 'log', () => {});
+  assert.equal(await bot.bookEarliest({}, ['2035-11-10']), null);
+  assert.equal(booked.length, 0);
+  assert.ok(logs.mock.calls.some(call =>
+    /no ASC slot.*2035-11-10.*2035-01-01T12:05:00.000Z/.test(call.arguments.join(' '))));
+});
+
+test('candidate review: no configured ASC facility retains consulate-only booking', async () => {
+  const { bot, booked } = makeBot({ overrides: { ascFacilityId: undefined } });
+  assert.equal(await bot.bookEarliest({}, ['2026-11-10', '2026-11-11']), '2026-11-10');
+  assert.equal(booked.length, 1);
+  assert.equal(booked[0][5], null);
+});
+
+test('candidate review: unknown booking outcomes are surfaced rather than treated as success', async t => {
+  const { bot } = makeBot();
+  const attempt = t.mock.method(bot, 'bookAppointment', async () => true);
+  await assert.rejects(bot.bookEarliest({}, ['2026-11-10', '2026-11-11']), /Unknown booking outcome/);
+  assert.equal(attempt.mock.callCount(), 1);
 });

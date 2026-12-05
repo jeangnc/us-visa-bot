@@ -191,13 +191,13 @@ The bot will:
    - Must be before maximum date (`--max` / `MAX_DATE`) if specified
    - Must fall on an allowed interview weekday (`CONSULATE_WEEKDAYS`) if specified
    - Will exit successfully if target date (`-t`) is reached
-4. **Find a bookable slot**, trying up to three interview dates per check, earliest first. When an interview has no time or no configured ASC slot, try the next date. ASC lookups remain scoped to the selected interview slot and its allowed weekdays. Stop after any booking submission or safety refusal; a check must never submit twice.
+4. **Find a bookable slot**, trying up to three interview dates per check, earliest first. When an interview has no time or no ASC slot is available for a configured ASC facility, try the next date. ASC lookups remain scoped to the selected interview slot and its allowed weekdays. Stop after any booking submission or safety refusal; a check must never submit twice.
 5. **Book** the appointment the same way the site does: confirm the scheduling limit warning, select every applicant of a group schedule, then submit
 6. **Continue** monitoring until target is reached or manually stopped
 
 ### Interview-date fallback
 
-The bot considers up to three distinct valid interview dates per check, earliest first. It tries the next date only when the current date has no interview time or no configured ASC slot. A safety refusal, unavailable booking form, or any submission ends that check; a scan never submits more than once. An uncertain submission still stops the bot rather than trying another date.
+The bot considers up to three distinct valid interview dates per check, earliest first. It tries the next date only when the current date has no interview time or no ASC slot is available for the configured `ASC_FACILITY_ID`. An unset ASC facility retains the consulate-only flow; configuration absence is not an unavailable ASC slot. A safety refusal, unavailable booking form, or any submission ends that check; a scan never submits more than once. An uncertain submission still stops the bot rather than trying another date.
 
 An unavailable date is cached for five minutes before its time/ASC lookups are repeated. The cache survives re-login and errors midway through a scan. Date and weekday safety checks still run before consulting the cache. This cooldown is distinct from the global five-minute POST backoff after a proven unchanged rejection.
 

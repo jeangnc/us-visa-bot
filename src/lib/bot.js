@@ -169,7 +169,9 @@ export class Bot {
     const asc = ascFacilityId ? await this.findAscSlot(sessionHeaders, date, time) : null;
 
     if (ascFacilityId && !asc) {
-      this.unavailableDates.set(date, Date.now() + UNAVAILABLE_RETRY_MS);
+      const nextRetry = Date.now() + UNAVAILABLE_RETRY_MS;
+      this.unavailableDates.set(date, nextRetry);
+      log(`no ASC slot for interview ${date} ${time}; retry after ${new Date(nextRetry).toISOString()}`);
       return 'unavailable';
     }
 
