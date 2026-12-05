@@ -73,6 +73,355 @@ function makeBot({ dates = [], ascDates = ['2026-10-27'], previousAppointment = 
 
 const stubExit = (t) => t.mock.method(process, 'exit', (code) => { throw new Error(`exit ${code}`); });
 
+test('empty-list review: counts empty lists and resets when any dates return', async () => {
+  const { bot } = makeBot();
+  const lists = [[], [], ['2027-03-10']];
+  bot.client.checkAvailableDate = async () => lists.shift();
+  await bot.checkAvailableDate({}, '2027-03-04');
+  await bot.checkAvailableDate({}, '2027-03-04');
+  assert.equal(bot.emptyStreak, 2);
+  assert.equal(await bot.checkAvailableDate({}, '2027-03-04'), null);
+  assert.equal(bot.emptyStreak, 0);
+});
+
+test('owner feedback: short session retries preserve the empty-list history', () => {
+  const result = runCommand(`
+    globalThis.setTimeout = callback => queueMicrotask(callback);
+    let logins = 0;
+    let checks = 0;
+    Bot.prototype.initialize = async function () {
+      if (++logins === 2) {
+        console.log(JSON.stringify({ streak: this.emptyStreak, since: this.emptySince }));
+        process.exit(0);
+      }
+      return {};
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      if (++checks === 3) throw new Error('Session expired');
+      return [];
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const state = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.equal(state.streak, 2);
+  assert.ok(Number.isFinite(state.since));
+});
+
+test('owner feedback: consecutive login failures back off exponentially with a five-minute cap', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    const delays = [];
+    globalThis.setTimeout = (callback, delay) => {
+      delays.push(delay);
+      mock.timers.tick(delay);
+      queueMicrotask(callback);
+    };
+    let attempts = 0;
+    VisaHttpClient.prototype.login = async () => {
+      if (++attempts === 7) {
+        console.log(JSON.stringify(delays));
+        process.exit(0);
+      }
+      throw new Error('Invalid credentials');
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)),
+    [30000, 60000, 120000, 240000, 300000, 300000]);
+});
+
+test('owner feedback: three rapid empty responses do not pause before five minutes', () => {
+  const result = runCommand(`
+    import assert from 'node:assert/strict';
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2035-01-01T12:00:00Z') });
+    let checks = 0;
+    let logins = 0;
+    VisaHttpClient.prototype.login = async () => { logins++; return {}; };
+    VisaHttpClient.prototype.checkAvailableDate = async () => { checks++; return []; };
+    botCommand({ current: '2036-03-04' }).catch(error => { console.error(error); process.exit(1); });
+    const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+    await settle();
+    for (let i = 0; i < 3; i++) { mock.timers.tick(3000); await settle(); }
+    assert.equal(checks, 4, 'Monitoring must continue after three rapid empty responses');
+    assert.equal(logins, 1);
+    console.log('rapid empties do not pause');
+    process.exit(0);
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /rapid empties do not pause/);
+});
+
+test('owner feedback: rate-limit detection requires both the count and full five-minute window', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 0 });
+  const { bot } = makeBot();
+  await bot.checkAvailableDate({}, '2036-03-04');
+  t.mock.timers.tick(300000);
+  assert.equal(bot.isLikelyRateLimited(), false);
+  await bot.checkAvailableDate({}, '2036-03-04');
+  assert.equal(bot.isLikelyRateLimited(), false);
+  await bot.checkAvailableDate({}, '2036-03-04');
+  assert.equal(bot.isLikelyRateLimited(), true);
+
+  bot.client.checkAvailableDate = async () => ['2037-01-01'];
+  assert.equal(await bot.checkAvailableDate({}, '2036-03-04'), null);
+  assert.equal(bot.isLikelyRateLimited(), false);
+  assert.equal(bot.emptySince, null);
+  bot.client.checkAvailableDate = async () => [];
+  for (let i = 0; i < 3; i++) await bot.checkAvailableDate({}, '2036-03-04');
+  t.mock.timers.tick(299999);
+  assert.equal(bot.isLikelyRateLimited(), false);
+  t.mock.timers.tick(1);
+  assert.equal(bot.isLikelyRateLimited(), true);
+});
+
+test('owner feedback: socket cooldown clears stale empty history', () => {
+  const result = runCommand(`
+    const delays = [];
+    globalThis.setTimeout = (callback, delay) => { delays.push(delay); queueMicrotask(callback); };
+    let logins = 0;
+    let checks = 0;
+    Bot.prototype.initialize = async function () {
+      if (++logins === 2) {
+        console.log(JSON.stringify({ streak: this.emptyStreak, since: this.emptySince, delays }));
+        process.exit(0);
+      }
+      return {};
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      if (++checks === 3) throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+      return [];
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const state = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.equal(state.streak, 0);
+  assert.equal(state.since, null);
+  assert.equal(state.delays.at(-1), 3600000);
+});
+
+test('owner feedback: repeated short session errors cannot evade the empty-list cooldown', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    const histories = [];
+    let checks = 0;
+    let logins = 0;
+    Bot.prototype.initialize = async function () {
+      logins++;
+      histories.push(this.emptyStreak);
+      return {};
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      if (++checks % 3 === 0) throw new Error('Session expired');
+      return [];
+    };
+    globalThis.setTimeout = (callback, delay) => {
+      if (delay === 3600000) {
+        console.log(JSON.stringify({ histories, logins, checks }));
+        process.exit(0);
+      }
+      mock.timers.tick(delay);
+      queueMicrotask(callback);
+    };
+    await botCommand({ current: '2036-03-04' });
+  `, undefined, { REFRESH_DELAY: '150' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const state = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.deepEqual(state.histories, [0, 2]);
+  assert.equal(state.checks, 4);
+});
+
+test('owner feedback: a successful availability read resets exponential failure backoff', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    const delays = [];
+    let logins = 0;
+    let reads = 0;
+    VisaHttpClient.prototype.login = async () => {
+      logins++;
+      if (logins <= 2 || logins === 4) throw new Error('Invalid credentials');
+      if (logins === 5) {
+        console.log(JSON.stringify(delays));
+        process.exit(0);
+      }
+      return {};
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async () => {
+      if (++reads === 2) throw new Error('Session expired');
+      return ['2037-01-01'];
+    };
+    globalThis.setTimeout = (callback, delay) => {
+      if (delay !== 3000) delays.push(delay);
+      mock.timers.tick(delay);
+      queueMicrotask(callback);
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [30000, 60000, 30000, 60000]);
+});
+
+test('empty-list review: twenty cooldowns enter botCommand only once', () => {
+  const result = runCommand(`
+    import { Session } from 'node:inspector/promises';
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    console.log = () => {};
+    const profiler = new Session();
+    profiler.connect();
+    await profiler.post('Profiler.enable');
+    await profiler.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+    let pauses = 0;
+    VisaHttpClient.prototype.login = async () => ({});
+    VisaHttpClient.prototype.checkAvailableDate = async () => [];
+    globalThis.setTimeout = (callback, delay) => {
+      mock.timers.tick(delay);
+      if (delay !== 3600000) return queueMicrotask(callback);
+      setImmediate(async () => {
+        pauses++;
+        if (pauses === 20) {
+          const coverage = await profiler.post('Profiler.takePreciseCoverage');
+          const command = coverage.result.find(script =>
+            script.url === ${JSON.stringify(new URL('../src/commands/bot.js', import.meta.url).href)});
+          const entries = command.functions.find(fn => fn.functionName === 'botCommand').ranges[0].count;
+          profiler.disconnect();
+          process.stdout.write(JSON.stringify({ pauses, entries }) + '\\n');
+          process.exit(0);
+        }
+        callback();
+      });
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const counts = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.equal(counts.pauses, 20);
+  assert.equal(counts.entries, 1);
+});
+
+test('empty-list review: three empties over five minutes pause all requests for exactly one hour', () => {
+  const result = runCommand(`
+    import assert from 'node:assert/strict';
+    import { mock } from 'node:test';
+    const start = Date.parse('2035-01-01T12:00:00Z');
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+    const logins = [];
+    const checks = [];
+    const clients = new Set();
+    const initialize = Bot.prototype.initialize;
+    Bot.prototype.initialize = async function () {
+      logins.push({ at: Date.now(), streak: this.emptyStreak });
+      return initialize.call(this);
+    };
+    VisaHttpClient.prototype.login = async function () {
+      clients.add(this);
+      return { Cookie: 'offline-session-' + logins.length };
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async (session) => {
+      checks.push({ at: Date.now(), cookie: session.Cookie });
+      return checks.length === 4 ? ['2036-04-01'] : [];
+    };
+    botCommand({ current: '2036-03-04' }).catch(error => {
+      console.error(error);
+      process.exit(1);
+    });
+    const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+    await settle();
+    assert.equal(checks.length, 1);
+    assert.equal(logins.length, 1);
+    mock.timers.tick(150000);
+    await settle();
+    assert.equal(checks.length, 2);
+    assert.equal(logins.length, 1);
+    mock.timers.tick(150000);
+    await settle();
+    assert.equal(checks.length, 3);
+    assert.equal(logins.length, 1);
+    mock.timers.tick(3599999);
+    await settle();
+    assert.equal(checks.length, 3, 'No availability polling during cooldown');
+    assert.equal(logins.length, 1, 'No login before the entire hour elapses');
+    mock.timers.tick(1);
+    await settle();
+    assert.equal(checks.length, 4);
+    assert.deepEqual(logins, [
+      { at: start, streak: 0 },
+      { at: start + 3900000, streak: 0 }
+    ]);
+    assert.equal(clients.size, 2);
+    assert.equal(checks[3].cookie, 'offline-session-2');
+    mock.timers.tick(150000);
+    await settle();
+    mock.timers.tick(150000);
+    await settle();
+    assert.equal(checks.length, 6);
+    assert.equal(logins.length, 2, 'Filtered nonempty dates reset the streak before two more empty responses');
+    console.log('threshold, full cooldown, fresh session, and reset verified');
+    process.exit(0);
+  `, undefined, { REFRESH_DELAY: '150' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /threshold, full cooldown, fresh session, and reset verified/);
+});
+
+test('empty-list review: ASC-only unavailability never starts the interview-list cooldown', async () => {
+  const { bot, booked } = makeBot({ dates: ['2026-11-10'], ascDates: [] });
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await bot.checkAvailableDate({}, '2027-03-04'), '2026-11-10');
+    assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+    assert.equal(bot.emptyStreak, 0);
+  }
+  assert.equal(booked.length, 0);
+});
+
+test('empty-list review: date ceilings, current booking, and POST backoff survive cooldown re-login', () => {
+  const result = runCommand(`
+    import assert from 'node:assert/strict';
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    globalThis.setTimeout = callback => queueMicrotask(callback);
+    let checks = 0;
+    let logins = 0;
+    const retryAfter = Date.now() + 300000;
+    Bot.prototype.initialize = async () => {
+      logins++;
+      return {};
+    };
+    Bot.prototype.checkAvailableDate = async function (session, current, min, max) {
+      checks++;
+      if (checks === 1) return '2035-11-20';
+      if (checks === 5) {
+        assert.equal(logins, 2);
+        assert.equal(current, '2035-11-20');
+        assert.equal(min, '2035-09-01');
+        assert.equal(max, '2035-10-20');
+        assert.equal(this.bookingRetryAfter, retryAfter);
+        assert.equal(this.emptyStreak, 0);
+        console.log('booking state preserved');
+        process.exit(0);
+      }
+      this.emptyStreak++;
+      this.emptySince = Date.now() - 300000;
+      return null;
+    };
+    Bot.prototype.bookAppointment = async function () {
+      this.bookingRetryAfter = retryAfter;
+      return true;
+    };
+    await botCommand({
+      current: '2036-03-04', min: '2035-09-01',
+      max: '2035-11-30', monthStepDown: true
+    });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /booking state preserved/);
+});
+
 test('ceiling steps down by one calendar month', () => {
   assert.equal(nextMaxDate('2026-11-10'), '2026-10-10');
   assert.equal(nextMaxDate('2026-10-28'), '2026-09-28');

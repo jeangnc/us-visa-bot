@@ -8,6 +8,8 @@ const toTs = (d) => parseDate(d);
 const weekday = (d) => new Date(toTs(d)).getUTCDay();
 const isAllowedDay = (d, weekdays) => !weekdays || weekdays.includes(weekday(d));
 const BOOKING_BACKOFF_MS = 5 * 60 * 1000;
+const EMPTY_LIST_LIMIT = 3;
+const EMPTY_LIST_WINDOW_MS = 5 * 60 * 1000;
 
 const isReadableSlot = slot => typeof slot?.date === 'string' &&
   typeof slot?.time === 'string' && typeof slot?.text === 'string' && slot.text.length > 0;
@@ -29,12 +31,19 @@ export class Bot {
     this.config = config;
     this.dryRun = options.dryRun || false;
     this.bookingRetryAfter = options.bookingRetryAfter || 0;
+    this.emptyStreak = options.emptyStreak || 0;
+    this.emptySince = options.emptySince ?? null;
     this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password);
   }
 
   async initialize() {
     log('Initializing visa bot...');
     return await this.client.login();
+  }
+
+  isLikelyRateLimited() {
+    return this.emptyStreak >= EMPTY_LIST_LIMIT && this.emptySince !== null &&
+      Date.now() - this.emptySince >= EMPTY_LIST_WINDOW_MS;
   }
 
   async checkAvailableDate(sessionHeaders, currentBookedDate, minDate, maxDate) {
@@ -48,10 +57,14 @@ export class Bot {
     );
 
     if (!dates || dates.length === 0) {
-      log("no dates available");
+      if (this.emptyStreak === 0) this.emptySince = Date.now();
+      this.emptyStreak += 1;
+      log(`no dates available (${this.emptyStreak} in a row)`);
       return null;
     }
 
+    this.emptyStreak = 0;
+    this.emptySince = null;
     const goodDates = dates.filter(date => {
       const dateTs = toTs(date);
 
