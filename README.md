@@ -7,7 +7,7 @@ An automated bot that monitors and reschedules US visa interview appointments to
 - 🔄 Continuously monitors available appointment slots
 - 📅 Automatically books earlier dates when found  
 - 🎯 Configurable target, minimum and maximum date constraints
-- 🗓️ Allowed weekdays, separately for the interview and the ASC appointment
+- 🗓️ Allowed weekdays, independently for the interview and ASC appointment
 - 🪪 Books the ASC (biometrics/CASV) appointment together with the interview
 - 👨‍👩‍👧 Supports group (family) schedules
 - 🧮 Protects limited reschedule attempts (max date + stop on unconfirmed booking)
@@ -21,7 +21,7 @@ The bot logs into your account on https://ais.usvisa-info.com/ and checks for av
 
 ## Prerequisites
 
-- Node.js 18+ 
+- Node.js 22.20+ (CI tests the maintained Node.js 22, 24, and 26 LTS lines)
 - A valid US visa interview appointment
 - Access to https://ais.usvisa-info.com/
 
@@ -67,9 +67,9 @@ See [.env.example](.env.example) for a commented template.
 | `SCHEDULE_ID` | Your appointment schedule ID | Found in URL when rescheduling: <br>`https://ais.usvisa-info.com/en-{COUNTRY_CODE}/niv/schedule/{SCHEDULE_ID}/continue_actions` |
 | `FACILITY_ID` | Your consulate facility ID | See [Finding Your Facility IDs](#finding-your-facility-ids) <br>Examples: Paris = `44`, Sao Paulo = `56` |
 | `ASC_FACILITY_ID` | Your ASC (biometrics, "CASV" in Brazil) facility ID | Optional. **Required in countries with a separate ASC appointment** (e.g. Brazil, Mexico, Colombia): without it the site drops your existing ASC appointment. See [Finding Your Facility IDs](#finding-your-facility-ids) |
-| `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional. See [Limited reschedule attempts](#limited-reschedule-attempts). The `--max` flag overrides it |
-| `CONSULATE_WEEKDAYS` | Weekdays you can attend the interview | Optional. Comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all`. Defaults to `all`. Example: `mon,wed` |
-| `ASC_WEEKDAYS` | Weekdays you can attend the ASC appointment | Optional, same format as `CONSULATE_WEEKDAYS`. Defaults to `all` |
+| `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
+| `CONSULATE_WEEKDAYS` | Allowed interview weekdays | Optional: comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all` (default). Example: `mon,wed` |
+| `ASC_WEEKDAYS` | Allowed ASC weekdays | Optional, same format as `CONSULATE_WEEKDAYS`; independent of the interview restriction. A restricted list requires `ASC_FACILITY_ID` |
 | `REFRESH_DELAY` | Seconds between checks | Optional, defaults to 3 seconds. Short delays get the account soft-banned sooner, see [Rate Limiting](#rate-limiting-soft-ban) |
 
 ### Finding Your Facility IDs
@@ -86,7 +86,7 @@ See [.env.example](.env.example) for a commented template.
 Run the bot with your current appointment date:
 
 ```bash
-npm start -- -c <current_date> [-t <target_date>] [-m <min_date>] [--max <max_date>] [--dry-run]
+npm start -- -c <current_date> [-t <target_date>] [-m <min_date>] [--max <max_date>] [--month-step-down] [--dry-run]
 ```
 
 ### Command Line Arguments
@@ -97,6 +97,7 @@ npm start -- -c <current_date> [-t <target_date>] [-m <min_date>] [--max <max_da
 | `-t` | `--target` | ❌ | Target date to stop at - exits successfully when reached |
 | `-m` | `--min` | ❌ | Minimum acceptable date - skips dates before this |
 | | `--max` | ❌ | Maximum acceptable date - skips dates after this (overrides `MAX_DATE`) |
+| | `--month-step-down` | ❌ | Require at least one calendar month of improvement, starting with the first booking |
 | | `--dry-run` | ❌ | Go through the whole booking flow but only log what would be submitted |
 
 ### Examples
@@ -114,8 +115,11 @@ npm start -- -c 2023-06-15 -m 2023-05-01
 # With both constraints - only book between May 1st and June 1st
 npm start -- -c 2023-06-15 -t 2023-06-01 -m 2023-05-01
 
-# Limited attempts - only spend one on a date until the end of May
+# Ceiling only - keep looking for any earlier date within May
 npm start -- -c 2023-08-15 --max 2023-05-31
+
+# Limited attempts - require a calendar month of improvement per booking
+npm start -- -c 2027-08-15 --max 2027-05-31 --month-step-down
 
 # Check your setup without booking anything
 npm start -- -c 2023-06-15 --dry-run
@@ -124,41 +128,54 @@ npm start -- -c 2023-06-15 --dry-run
 npm start -- --help
 ```
 
-### Saving the Log
-
-The bot only prints to the terminal. To keep the whole run (useful to see, for example, when the site started rate limiting), also write it to `bot.log`:
-
-```powershell
-# Windows PowerShell
-npm start -- -c 2023-06-15 | Tee-Object -FilePath bot.log -Append
-```
-
-```bash
-# macOS / Linux
-npm start -- -c 2023-06-15 | tee -a bot.log
-```
-
-`bot.log` is gitignored because it contains your schedule and applicant IDs.
-
 ## Limited Reschedule Attempts
 
 Some countries limit how many times you can reschedule (e.g. Brazil and Canada allow 3). Without constraints the bot would spend an attempt on any earlier date, even one only a day earlier.
 
-With a max date (`MAX_DATE` or `--max`):
-- Dates after the max date are ignored.
-- After each booking, the max date steps down to **the end of the previous month**, so another attempt is only spent to gain at least a whole month. Example: with `--max 2026-11-30`, booking Nov 20 makes only October count; booking in October makes September the limit, which is already in the past, so the bot stops.
-- The bot stops when the max date has passed, because nothing else can be found.
-- If the site does not confirm a submitted booking, the bot stops instead of retrying, so an unknown state never costs a second attempt. Check the site before restarting.
+Current (`-c`), minimum (`-m`), and maximum dates must be real `YYYY-MM-DD` calendar dates. Invalid input is rejected before login. The minimum and maximum are inclusive; a candidate must always be earlier than the current booking.
+
+`MAX_DATE` / `--max` is only a ceiling. It does not change after booking and does not enable monthly step-down, including on accounts without a reschedule limit. It expires after the maximum date ends in the computer's local timezone, not at UTC midnight.
+
+Enable **`--month-step-down`** separately to require at least one calendar month of improvement before the first booking and after every confirmed booking. It keeps the same day in the previous month, clamped to that month's last day: March 1 becomes February 1, March 31 becomes February 28 (29 in a leap year), and November 20 becomes October 20. When combined with `--max`, the earlier ceiling wins. The effective ceiling survives retry/re-login restarts.
+
+Before any real POST, the bot must be able to read the existing appointment so it can compare the outcome. After submission:
+- The actual consulate date and time must match the selected slot. When ASC is configured, its date and time must also match; a date-only or consulate-only match cannot confirm a paired booking.
+- If the appointment is exactly unchanged and the remaining-attempt count is unchanged, monitoring continues, but another booking POST waits **at least five minutes**. The same applies when both reads identify the recognized no-counter scheduling form. The POST backoff survives retry/re-login restarts; availability polling continues.
+- A missing or unreadable counter is **not** treated as an unlimited account. Only a complete recognized appointment form with no remaining-attempt warning establishes the no-counter flow.
+- An unreadable or unexpected appointment, changed limit state, failed POST, or unreadable POST response stops the bot when the outcome is uncertain. Check the site before restarting.
+- Failure to save the diagnostic HTML is logged, but verification still runs. A local file error alone cannot turn a confirmed booking into a retry.
+
+### Confirmation layout support
+
+The confirmation flow expects the English group-page link (`a[href*="/groups/"]`), `.consular-appt`, and, for configured ASC bookings, `.asc-appt`. Dates must use full English month names and 24-hour times. Both the selected consulate and configured ASC date/time are checked; conflicting appointment cards and unsuccessful HTTP responses cannot establish confirmation.
+
+The ASC selector is also used by this [independent public implementation](https://github.com/Narias1999/visabot/blob/7d9e8c8c9501729a74949664b0964ddf0ff73fe8/src/getCurrentAppointmentDate.js). That corroborates the selector, not current live compatibility. Live evidence so far is limited to the Brazilian group layout described in the PR; offline fixtures do **not** establish support for other countries or account layouts.
+
+If either required existing slot is missing or unreadable, the bot stops **before** submitting a paired booking. This conservative flow does not automate recovery of an already-missing ASC appointment without representative evidence of that account flow. Do not remove the guard or guess success when markup is missing. Other layouts need sanitized representative HTML and regression tests before claiming support.
+
+### Allowed weekdays
+
+`CONSULATE_WEEKDAYS` and `ASC_WEEKDAYS` accept English three-letter weekday names separated by commas. Case and surrounding spaces are ignored. Unset, empty, or `all` means unrestricted; invalid names, empty list items, and mixing `all` with a list stop the bot before login.
+
+If `ASC_WEEKDAYS` is restricted, `ASC_FACILITY_ID` is required. The bot must not silently ignore an ASC weekday restriction because its facility was omitted.
+
+The interview must satisfy both its weekday restriction and all current/minimum/maximum/month-step-down boundaries. The interview weekday is rechecked before time lookups or a booking POST.
+
+For ASC, the bot skips disallowed dates without requesting their time slots and tries the remaining allowed dates in the order returned by the site. If the first allowed date has no times, it tries the next allowed date. If none has a time, nothing is submitted.
+
+Weekdays refer to the calendar dates returned by the site, computed in UTC so a host timezone cannot turn a Monday into Sunday. This is separate from maximum-date expiration, which uses the computer's local calendar day.
 
 ## Rate Limiting (Soft Ban)
 
 The site has no published rate limit, but too many requests or logins in a short time get the account temporarily throttled ("soft ban"):
 
 - **Symptom:** the date list comes back empty (`no dates available`) even though dates existed minutes before. In the browser, the reschedule page shows a red message saying there are no appointments at the selected location *or the system is busy* (in Portuguese: "Não há agendamentos disponíveis no local selecionado ou o sistema está ocupado"). The account itself is not locked, and you can still log in.
-- **Cause:** every run of the bot (including `--dry-run`) and every debugging script logs in again, and manual page refreshes also count. In our case, about 8 logins within 10 minutes (several dry runs and debugging scripts) triggered it right away. Polling alone also adds up: community reports mention empty lists after ~48 requests, or after ~3 hours of polling every 60 seconds. In one of our runs at a ~30 second interval, the site started resetting connections (`ECONNRESET`) after about 2 hours of polling, and after the third reset the date list came back empty.
+- **Cause:** every run of the bot (including `--dry-run`) and every debugging script logs in again, and manual page refreshes also count. In our case, about 8 logins within 10 minutes (several dry runs and debugging scripts) triggered it right away. Polling alone also adds up: community reports mention empty lists after ~48 requests, or after ~3 hours of polling every 60 seconds.
 - **Duration:** there is no official policy. Community reports consistently mention **about 5 hours**. Some tools simply sleep 5 hours when the list is empty, others retry after 1 hour.
-- **What the bot does:** after a connection reset, or after 3 empty date lists in a row, it pauses for 1 hour and then logs in again, instead of polling through the ban (which returns nothing and may extend it). The site's session also expires after about 1 hour; the bot logs in again on its own.
-- **What to do:** leave the bot running and let it pause. Do not keep refreshing the site or restarting the bot, since each restart is a new login.
+- **Automatic recovery:** once at least three empty interview-date responses span at least five minutes, the bot pauses for one hour, then logs in again and starts a fresh count. Three rapid empty responses do not trigger the pause. A nonempty response resets both the streak and its time window even if its dates fail your filters. Empty lists can also mean genuine unavailability; this is a conservative polling policy, not proof of a ban or a guarantee of recovery.
+- **During the pause:** no availability polling, booking, or login occurs until the full hour elapses. Restarting creates a fresh session without accumulating recursive command promises, and preserves the current booking, effective date ceiling, and POST backoff. Empty ASC availability does not count toward the interview-date streak.
+- **Session failures:** short session/authentication retries preserve the empty-list count and starting time. Repeated failures wait 30, 60, 120, 240, then at most 300 seconds before retrying. The delay resets after a successful availability read, not merely after login. Socket errors still trigger the existing one-hour cooldown. A completed one-hour pause clears the old empty history.
+- **What to do:** stop the bot (Ctrl+C), do not keep refreshing the site, open the reschedule page once after a few hours, and restart the bot only when dates show up again. Polling through the ban returns nothing and may extend it.
 - **Prevention:** do not run several dry runs, restarts or debugging scripts back to back; test once and leave it running. Prefer a longer `REFRESH_DELAY`: a steady, slower poll over the whole day catches more cancellations than a fast burst followed by hours of soft ban.
 
 Sources (community reports, not official): [gist comments on ban length and intervals](https://gist.github.com/Svision/04202d93fb32d14f00ac746879820722), [uxDaniel/visa_rescheduler#76](https://github.com/uxDaniel/visa_rescheduler/issues/76), [zangjiucheng/us_visa_scheduler](https://github.com/zangjiucheng/us_visa_scheduler).
@@ -174,9 +191,19 @@ The bot will:
    - Must be before maximum date (`--max` / `MAX_DATE`) if specified
    - Must fall on an allowed interview weekday (`CONSULATE_WEEKDAYS`) if specified
    - Will exit successfully if target date (`-t`) is reached
-4. **Find an ASC slot** for the earliest interview slot when `ASC_FACILITY_ID` is set: the first one on an allowed weekday (`ASC_WEEKDAYS`). The ASC calendar depends on the interview slot, so it cannot be searched on its own. No ASC slot, no booking: the bot tries the next interview date (up to 3 per check), and otherwise tries again on the next check. At most one booking is submitted per check
+4. **Find a bookable slot**, trying up to three interview dates per check, earliest first. When an interview has no time or no configured ASC slot, try the next date. ASC lookups remain scoped to the selected interview slot and its allowed weekdays. Stop after any booking submission or safety refusal; a check must never submit twice.
 5. **Book** the appointment the same way the site does: confirm the scheduling limit warning, select every applicant of a group schedule, then submit
 6. **Continue** monitoring until target is reached or manually stopped
+
+### Interview-date fallback
+
+The bot considers up to three distinct valid interview dates per check, earliest first. It tries the next date only when the current date has no interview time or no configured ASC slot. A safety refusal, unavailable booking form, or any submission ends that check; a scan never submits more than once. An uncertain submission still stops the bot rather than trying another date.
+
+An unavailable date is cached for five minutes before its time/ASC lookups are repeated. The cache survives re-login and errors midway through a scan. Date and weekday safety checks still run before consulting the cache. This cooldown is distinct from the global five-minute POST backoff after a proven unchanged rejection.
+
+The three-date budget limits candidate probes, not total HTTP requests: ASC search may need several allowed-day lookups. This is a conservative request bound, not an officially verified safe rate. During a candidate's cooldown the bot does not probe its time/ASC availability, so a newly opened slot on that date may wait up to five minutes to be noticed.
+
+After a confirmed fallback booking, the current date, target check, and optional monthly step-down use the date actually booked. `--max` alone remains unchanged. The multi-date selection helper returns all valid dates; the existing single-date helper remains available for callers that only need the first.
 
 ## Output Examples
 
@@ -187,11 +214,10 @@ The bot will:
 [2023-07-16T10:30:01.000Z] Logging in
 [2023-07-16T10:30:03.000Z] date 2023-09-01 is further than already booked (2023-08-15)
 [2023-07-16T10:30:03.000Z] no good dates found after filtering
-[2023-07-16T10:30:06.000Z] found 1 good dates: 2023-07-15
+[2023-07-16T10:30:06.000Z] found 1 good dates: 2023-07-15, using earliest: 2023-07-15
 [2023-07-16T10:30:06.000Z] booking 2023-07-15 09:00 + ASC 2023-07-10 08:30
 [2023-07-16T10:30:07.000Z] group schedule, selecting applicants: 111, 222
 [2023-07-16T10:30:08.000Z] booked 2023-07-15 09:00 + ASC 2023-07-10 08:30
-[2023-07-16T10:30:08.000Z] Rescheduled to 2023-07-15. From now on only dates up to 2023-06-30 count.
 [2023-07-16T10:30:08.000Z] Target date reached! Successfully booked appointment on 2023-07-15
 ```
 
@@ -201,8 +227,9 @@ The bot will:
 - ✅ **Respects constraints** - Won't book outside your specified date range
 - ✅ **Keeps your ASC appointment** - Never submits without an ASC slot when `ASC_FACILITY_ID` is set
 - ✅ **Verified bookings** - Stops if the site does not confirm a booking, instead of retrying blindly
+- ✅ **POST backoff** - Proven unchanged rejections wait at least five minutes before another booking submission
 - ✅ **Graceful exit** - Stops automatically when target is reached
-- ✅ **Error recovery** - Pauses 1 hour after connection resets or repeated empty date lists, then logs in again
+- ✅ **Error recovery** - Backs off session failures and pauses for one hour after at least three empty date responses spanning five minutes
 - ✅ **Secure credentials** - Uses environment variables for sensitive data
 
 ## Testing
@@ -211,14 +238,19 @@ The bot will:
 npm test
 ```
 
-The tests run offline against a stubbed client.
+The tests run offline against stubbed clients and HTTP fixtures, with unmocked requests blocked. Date/time boundary tests use controlled clocks and timezones; no real appointments or credentials are needed.
+
+Fallback regressions cover multiple candidates, safety-stop outcomes, one POST per scan, the three-distinct-date budget, exact cache expiry, re-login preservation, and command-state updates after booking the second date.
+
+The empty-list regressions run the real monitoring command with stubbed requests and controlled timers: they check both the count and five-minute window, all 3,600 seconds without requests, history across short retries, a fresh count after cooldown, exponential login backoff, and preserved booking constraints. A repeated-cooldown test counts command entries across twenty cooldowns instead of depending on Node's internal promise counts.
 
 ## Contributing
 
 1. Fork the repository
 2. Create a feature branch
 3. Make your changes
-4. Submit a pull request
+4. Run the checks in [CONTRIBUTING.md](CONTRIBUTING.md)
+5. Submit a pull request
 
 ## License
 

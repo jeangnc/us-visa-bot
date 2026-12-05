@@ -1,35 +1,42 @@
 import { VisaHttpClient } from './client.js';
 import { WEEKDAYS } from './config.js';
-import { log } from './utils.js';
+import { log, parseDate, parseMaxDate } from './utils.js';
 
 // Based on https://github.com/jeangnc/us-visa-bot/issues/51: a hard ceiling so limited
 // reschedule attempts are never spent on dates that are only slightly earlier
-const toTs = (d) => Date.parse(d + 'T00:00:00Z');
+const toTs = (d) => parseDate(d);
 const weekday = (d) => new Date(toTs(d)).getUTCDay();
-// null means any day
 const isAllowedDay = (d, weekdays) => !weekdays || weekdays.includes(weekday(d));
-// Interview dates tried per check when the earlier ones have no slot (each costs a few requests)
+const BOOKING_BACKOFF_MS = 5 * 60 * 1000;
+const EMPTY_LIST_LIMIT = 3;
+const EMPTY_LIST_WINDOW_MS = 5 * 60 * 1000;
 const MAX_CANDIDATES = 3;
+const UNAVAILABLE_RETRY_MS = 5 * 60 * 1000;
 
-// The group page shows dates like "4 March, 2027"
-const siteDate = (d) => {
-  const t = new Date(toTs(d));
-  return `${t.getUTCDate()} ${t.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' })}, ${t.getUTCFullYear()}`;
-};
+const isReadableSlot = slot => typeof slot?.date === 'string' &&
+  typeof slot?.time === 'string' && typeof slot?.text === 'string' && slot.text.length > 0;
+const isReadableAppointment = (appointment, requireAsc) =>
+  isReadableSlot(appointment?.consulate) && (!requireAsc || isReadableSlot(appointment?.asc));
+const matchesSlot = (actual, expected) =>
+  isReadableSlot(actual) && actual.date === expected.date && actual.time === expected.time;
 
-// Last day of the month before `date`: after booking in November, only October is worth another attempt
+// Subtract a calendar month, clamping days such as March 31 to February's last day.
 export function nextMaxDate(date) {
   const d = new Date(toTs(date));
-  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0)).toISOString().slice(0, 10);
+  const previousMonth = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 0));
+  previousMonth.setUTCDate(Math.min(d.getUTCDate(), previousMonth.getUTCDate()));
+  return previousMonth.toISOString().slice(0, 10);
 }
 
 export class Bot {
   constructor(config, options = {}) {
     this.config = config;
     this.dryRun = options.dryRun || false;
+    this.bookingRetryAfter = options.bookingRetryAfter || 0;
+    this.emptyStreak = options.emptyStreak || 0;
+    this.emptySince = options.emptySince ?? null;
+    this.unavailableDates = new Map(options.unavailableDates || []);
     this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password);
-    // Consecutive empty date lists: the site's usual sign of rate limiting
-    this.emptyStreak = 0;
   }
 
   async initialize() {
@@ -37,8 +44,19 @@ export class Bot {
     return await this.client.login();
   }
 
-  // Interview dates that satisfy every constraint, earliest first
+  isLikelyRateLimited() {
+    return this.emptyStreak >= EMPTY_LIST_LIMIT && this.emptySince !== null &&
+      Date.now() - this.emptySince >= EMPTY_LIST_WINDOW_MS;
+  }
+
+  async checkAvailableDate(sessionHeaders, currentBookedDate, minDate, maxDate) {
+    return (await this.checkAvailableDates(sessionHeaders, currentBookedDate, minDate, maxDate))[0] ?? null;
+  }
+
   async checkAvailableDates(sessionHeaders, currentBookedDate, minDate, maxDate) {
+    const currentTs = parseDate(currentBookedDate, 'Current date');
+    const minTs = minDate ? parseDate(minDate, 'Minimum date') : null;
+    const maxTs = maxDate ? parseMaxDate(maxDate) : null;
     const dates = await this.client.checkAvailableDate(
       sessionHeaders,
       this.config.scheduleId,
@@ -46,16 +64,14 @@ export class Bot {
     );
 
     if (!dates || dates.length === 0) {
+      if (this.emptyStreak === 0) this.emptySince = Date.now();
       this.emptyStreak += 1;
       log(`no dates available (${this.emptyStreak} in a row)`);
       return [];
     }
 
     this.emptyStreak = 0;
-    const currentTs = toTs(currentBookedDate);
-    const maxTs = maxDate ? toTs(maxDate) : null;
-    const minTs = minDate ? toTs(minDate) : null;
-
+    this.emptySince = null;
     const goodDates = dates.filter(date => {
       const dateTs = toTs(date);
 
@@ -64,12 +80,12 @@ export class Bot {
         return false;
       }
 
-      if (maxTs && dateTs > maxTs) {
+      if (maxTs !== null && dateTs > maxTs) {
         log(`date ${date} is after max date (${maxDate})`);
         return false;
       }
 
-      if (minTs && dateTs < minTs) {
+      if (minTs !== null && dateTs < minTs) {
         log(`date ${date} is before minimum date (${minDate})`);
         return false;
       }
@@ -92,69 +108,90 @@ export class Bot {
     return goodDates;
   }
 
-  // Books the earliest date that has a slot. Moves on to the next date only when nothing was
-  // submitted for one (no interview time or no ASC slot), so a check never submits twice.
-  // Returns the booked date, or null.
   async bookEarliest(sessionHeaders, dates, maxDate) {
-    const candidates = dates.slice(0, MAX_CANDIDATES);
-
+    for (const [date, retryAt] of this.unavailableDates) {
+      if (retryAt <= Date.now()) this.unavailableDates.delete(date);
+    }
+    const candidates = [...new Set(dates)].slice(0, MAX_CANDIDATES);
     for (const [i, date] of candidates.entries()) {
       const result = await this.bookAppointment(sessionHeaders, date, maxDate);
-
-      if (result !== null) {
-        return result ? date : null;
-      }
-
-      if (i < candidates.length - 1) {
-        log(`${date} cannot be booked right now, trying ${candidates[i + 1]}`);
+      switch (result) {
+        case 'booked':
+          return date;
+        case 'stop':
+          return null;
+        case 'unavailable':
+          if (i < candidates.length - 1) {
+            log(`${date} cannot be booked right now, trying ${candidates[i + 1]}`);
+          }
+          break;
+        default:
+          throw new Error(`Unknown booking outcome: ${result}`);
       }
     }
-
     return null;
   }
 
-  // true: booked. null: this date cannot be booked now, another date may work.
-  // false: stop for this check. Exits when a submitted booking isn't confirmed.
+  // Only 'unavailable' permits another candidate; submission or safety refusal ends the check.
   async bookAppointment(sessionHeaders, date, maxDate) {
     const { scheduleId, facilityId, ascFacilityId } = this.config;
+    const maxTs = maxDate ? parseMaxDate(maxDate) : null;
 
-    // Safety re-check before booking
-    if (maxDate && toTs(date) > toTs(maxDate)) {
+    if (Date.now() < this.bookingRetryAfter) {
+      log(`booking submissions paused until ${new Date(this.bookingRetryAfter).toISOString()}`);
+      return 'stop';
+    }
+
+    if (maxTs !== null && toTs(date) > maxTs) {
       log(`Refusing to book ${date} because it is after max date (${maxDate})`);
-      return null;
+      return 'stop';
     }
 
     if (!isAllowedDay(date, this.config.consulateWeekdays)) {
       log(`Refusing to book ${date} because ${WEEKDAYS[weekday(date)]} is not an allowed interview weekday`);
-      return null;
+      return 'stop';
     }
 
+    const retryAt = this.unavailableDates.get(date);
+    if (retryAt > Date.now()) {
+      log(`unavailable date ${date} paused until ${new Date(retryAt).toISOString()}`);
+      return 'unavailable';
+    }
+    this.unavailableDates.delete(date);
     const time = await this.client.checkAvailableTime(sessionHeaders, scheduleId, facilityId, date);
 
     if (!time) {
       log(`no available time slots for date ${date}`);
-      return null;
+      this.unavailableDates.set(date, Date.now() + UNAVAILABLE_RETRY_MS);
+      return 'unavailable';
     }
 
     const asc = ascFacilityId ? await this.findAscSlot(sessionHeaders, date, time) : null;
 
     if (ascFacilityId && !asc) {
-      return null;
+      this.unavailableDates.set(date, Date.now() + UNAVAILABLE_RETRY_MS);
+      return 'unavailable';
     }
 
     const summary = `${date} ${time}${asc ? ` + ASC ${asc.date} ${asc.time}` : ''}`;
     log(`booking ${summary}`);
 
+    const appointmentBefore = this.dryRun ? null : await this.client.currentAppointment(sessionHeaders, scheduleId);
+    if (!this.dryRun && !isReadableAppointment(appointmentBefore, Boolean(asc))) {
+      log('Cannot read the existing appointment with this page layout; not posting. Check the site manually before restarting.');
+      process.exit(1);
+    }
+
     const attemptsBefore = this.dryRun ? null : await this.client.remainingAttempts(sessionHeaders, scheduleId);
     const submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
 
     if (!submitted) {
-      return false;
+      return 'stop';
     }
 
     if (this.dryRun) {
       log(`[DRY RUN] booked ${summary}`);
-      return true;
+      return 'booked';
     }
 
     // Confirm against what the site actually shows; stop whenever the outcome is unclear
@@ -167,19 +204,27 @@ export class Bot {
       process.exit(1);
     }
 
-    if (new RegExp(`\\b${siteDate(date)}`).test(appointment)) {
-      log(`booked ${summary} (attempts left: ${attemptsAfter ?? 'n/a'})`);
-      return true;
+    if (isReadableAppointment(appointment, Boolean(asc)) &&
+        matchesSlot(appointment.consulate, { date, time }) &&
+        (!asc || matchesSlot(appointment.asc, asc))) {
+      log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
+      return 'booked';
     }
 
-    // Only keep looking when nothing changed and the attempt counter proves no attempt was spent
-    if (!appointment || attemptsBefore === null || attemptsAfter !== attemptsBefore) {
-      log(`booking NOT confirmed for ${summary}: site shows "${appointment}", attempts left ${attemptsBefore} -> ${attemptsAfter}. Check the site manually before restarting.`);
+    const sameLimit = attemptsBefore.kind === 'limited' &&
+      attemptsAfter.kind === 'limited' && attemptsBefore.remaining === attemptsAfter.remaining;
+    const noLimit = attemptsBefore.kind === 'unlimited' && attemptsAfter.kind === 'unlimited';
+    const unchanged = isReadableAppointment(appointment, Boolean(asc)) &&
+      appointment.consulate.text === appointmentBefore.consulate.text &&
+      (appointment.asc?.text ?? null) === (appointmentBefore.asc?.text ?? null);
+    if (!unchanged || (!sameLimit && !noLimit)) {
+      log(`booking NOT confirmed for ${summary}: appointment changed or is unreadable, attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
       process.exit(1);
     }
 
-    log(`booking ${summary} was not applied (slot probably taken): site still shows "${appointment}", attempts left ${attemptsAfter}. Keep looking.`);
-    return false;
+    this.bookingRetryAfter = Date.now() + BOOKING_BACKOFF_MS;
+    log(`booking ${summary} was not applied: the appointment and limit state are unchanged. Booking submissions paused for at least 5 minutes.`);
+    return 'stop';
   }
 
   // The ASC slot must be booked together, otherwise the site drops the existing ASC appointment
@@ -193,20 +238,22 @@ export class Bot {
       return null;
     }
 
-    const ascDate = ascDates.find(d => isAllowedDay(d, ascWeekdays));
+    for (const ascDate of ascDates) {
+      if (!isAllowedDay(ascDate, ascWeekdays)) {
+        log(`ASC date ${ascDate} is a ${WEEKDAYS[weekday(ascDate)]}, not an allowed ASC weekday`);
+        continue;
+      }
 
-    if (!ascDate) {
-      log(`no ASC dates on allowed weekdays (${ascWeekdays.map(d => WEEKDAYS[d]).join(', ')}) for consulate slot ${date} ${time}`);
-      return null;
+      const ascTime = await this.client.checkAvailableTime(sessionHeaders, scheduleId, ascFacilityId, ascDate, query);
+
+      if (!ascTime) {
+        log(`no ASC time slots for ${ascDate}`);
+        continue;
+      }
+
+      return { facilityId: ascFacilityId, date: ascDate, time: ascTime };
     }
 
-    const ascTime = await this.client.checkAvailableTime(sessionHeaders, scheduleId, ascFacilityId, ascDate, query);
-
-    if (!ascTime) {
-      log(`no ASC time slots for ${ascDate}`);
-      return null;
-    }
-
-    return { facilityId: ascFacilityId, date: ascDate, time: ascTime };
+    return null;
   }
 }

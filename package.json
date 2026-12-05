@@ -6,16 +6,23 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test test/bot.test.js",
-    "lint": "echo \"No linter configured\"",
+    "test": "node --import ./test/setup.js --test --test-timeout=30000 \"test/*.test.js\"",
+    "test:ci": "node --import ./test/setup.js --test --test-timeout=30000 --experimental-test-coverage \"test/*.test.js\"",
+    "lint": "eslint . --max-warnings=0",
     "dev": "node src/index.js"
   },
   "author": "Jean Carlos Gonçalves",
   "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {
-    "cheerio": "^1.0.0-rc.12",
-    "commander": "^14.0.0",
-    "dotenv": "^16.4.7",
-    "node-fetch": "^3.3.0"
+    "cheerio": "^1.2.0",
+    "commander": "^15.1.0",
+    "dotenv": "^18.0.10",
+    "node-fetch": "^3.3.2"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.14.0",
+    "nock": "^15.0.6"
   }
 }
