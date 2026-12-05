@@ -373,7 +373,7 @@ test('empty-list review: ASC-only unavailability never starts the interview-list
   const { bot, booked } = makeBot({ dates: ['2026-11-10'], ascDates: [] });
   for (let i = 0; i < 4; i++) {
     assert.equal(await bot.checkAvailableDate({}, '2027-03-04'), '2026-11-10');
-    assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+    assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'unavailable');
     assert.equal(bot.emptyStreak, 0);
   }
   assert.equal(booked.length, 0);
@@ -392,9 +392,9 @@ test('empty-list review: date ceilings, current booking, and POST backoff surviv
       logins++;
       return {};
     };
-    Bot.prototype.checkAvailableDate = async function (session, current, min, max) {
+    Bot.prototype.checkAvailableDates = async function (session, current, min, max) {
       checks++;
-      if (checks === 1) return '2035-11-20';
+      if (checks === 1) return ['2035-11-20'];
       if (checks === 5) {
         assert.equal(logins, 2);
         assert.equal(current, '2035-11-20');
@@ -407,11 +407,11 @@ test('empty-list review: date ceilings, current booking, and POST backoff surviv
       }
       this.emptyStreak++;
       this.emptySince = Date.now() - 300000;
-      return null;
+      return [];
     };
     Bot.prototype.bookAppointment = async function () {
       this.bookingRetryAfter = retryAfter;
-      return true;
+      return 'booked';
     };
     await botCommand({
       current: '2036-03-04', min: '2035-09-01',
@@ -445,7 +445,7 @@ test('without a max date any earlier date counts', async () => {
 
 test('without ASC_FACILITY_ID books the consulate only', async () => {
   const { bot, booked } = makeBot({ overrides: { ascFacilityId: undefined } });
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), true);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'booked');
   assert.equal(booked[0][5], null);
 });
 
@@ -456,7 +456,7 @@ test('after booking November, another November date is ignored', async () => {
 
 test('refuses to book after the ceiling', async () => {
   const { bot, booked } = makeBot();
-  assert.equal(await bot.bookAppointment({}, '2026-12-15', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-12-15', '2026-11-30'), 'stop');
   assert.equal(booked.length, 0);
 });
 
@@ -525,7 +525,7 @@ test('rejects invalid CLI and environment max dates before logging in', () => {
 
 test('never books without an ASC (CASV) slot', async () => {
   const { bot, booked } = makeBot({ ascDates: [] });
-  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), 'unavailable');
   assert.equal(booked.length, 0);
 });
 
@@ -534,7 +534,7 @@ test('tries another ASC day when the first day has no available time', async () 
   bot.client.checkAvailableTime = async (headers, schedule, facility, date) =>
     facility === config.ascFacilityId && date === '2026-10-27' ? undefined : '08:30';
 
-  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), true);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), 'booked');
   assert.deepEqual(booked[0][5], { facilityId: '60', date: '2026-10-28', time: '08:30' });
 });
 
@@ -543,13 +543,13 @@ test('never submits when all ASC days have no available times', async () => {
   bot.client.checkAvailableTime = async (headers, schedule, facility) =>
     facility === config.ascFacilityId ? undefined : '08:30';
 
-  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), 'unavailable');
   assert.equal(booked.length, 0);
 });
 
 test('books consulate and ASC together and confirms on the group page', async () => {
   const { bot, booked } = makeBot();
-  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), true);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), 'booked');
   assert.deepEqual(booked[0].slice(1, 6), ['1', '56', '2026-11-10', '08:30', { facilityId: '60', date: '2026-10-27', time: '08:30' }]);
 });
 
@@ -557,12 +557,12 @@ test('does not mistake 14 March for 4 March', async (t) => {
   stubExit(t);
   const unchanged = 'Consular Appointment: 14 March, 2027, 07:30';
   const { bot } = makeBot({ previousAppointment: unchanged, appointment: unchanged, attempts: [3, 3] });
-  assert.equal(await bot.bookAppointment({}, '2027-03-04'), false);
+  assert.equal(await bot.bookAppointment({}, '2027-03-04'), 'stop');
 });
 
 test('keeps looking when the booking was not applied and no attempt was spent', async () => {
   const { bot } = makeBot({ appointment: UNCHANGED, attempts: [3, 3] });
-  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10', '2026-11-30'), 'stop');
 });
 
 test('stops when the booking was not applied but the attempt counter changed', async (t) => {
@@ -743,7 +743,7 @@ test('dry-run delegates with the simulation flag without reading the attempt cou
     assert.fail('Dry-run must not read the attempt counter');
   });
 
-  assert.equal(await bot.bookAppointment(headers, '2030-06-01'), true);
+  assert.equal(await bot.bookAppointment(headers, '2030-06-01'), 'booked');
   assert.deepEqual(checkTime.mock.calls[0].arguments, [headers, '123', '456', '2030-06-01']);
   assert.equal(book.mock.callCount(), 1);
   assert.deepEqual(book.mock.calls[0].arguments, [headers, '123', '456', '2030-06-01', '09:00', null, true]);
@@ -758,7 +758,7 @@ for (const dryRun of [false, true]) {
       assert.fail('An appointment without a time must not be submitted');
     });
 
-    assert.equal(await bot.bookAppointment(headers, '2030-06-01'), false);
+    assert.equal(await bot.bookAppointment(headers, '2030-06-01'), 'unavailable');
     assert.equal(book.mock.callCount(), 0);
   });
 }
@@ -771,7 +771,7 @@ test('submits the selected date, time, facility, and session exactly once', asyn
   t.mock.method(bot.client, 'currentAppointment', async () => fixtureAppointment('Consular Appointment: 1 June, 2030, 09:00'));
   const book = t.mock.method(bot.client, 'book', async () => true);
 
-  assert.equal(await bot.bookAppointment(headers, '2030-06-01'), true);
+  assert.equal(await bot.bookAppointment(headers, '2030-06-01'), 'booked');
   assert.equal(book.mock.callCount(), 1);
   assert.deepEqual(book.mock.calls[0].arguments, [headers, '123', '456', '2030-06-01', '09:00', null, false]);
 });
@@ -831,7 +831,7 @@ test('owner review: the maximum date remains valid until local midnight in Brazi
     import { mock } from 'node:test';
     mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-04-01T02:30:00Z') });
     Bot.prototype.initialize = async () => ({});
-    Bot.prototype.checkAvailableDate = async () => {
+    Bot.prototype.checkAvailableDates = async () => {
       console.log('availability checked');
       process.exit(0);
     };
@@ -849,13 +849,13 @@ test('owner review: max alone remains a ceiling after a successful booking', () 
     globalThis.setTimeout = (callback) => queueMicrotask(callback);
     let checks = 0;
     Bot.prototype.initialize = async () => ({});
-    Bot.prototype.checkAvailableDate = async (session, current, min, max) => {
+    Bot.prototype.checkAvailableDates = async (session, current, min, max) => {
       checks++;
       console.log('ceiling ' + max);
       if (checks === 2) process.exit(0);
-      return '2035-11-20';
+      return ['2035-11-20'];
     };
-    Bot.prototype.bookAppointment = async () => true;
+    Bot.prototype.bookAppointment = async () => 'booked';
     await botCommand({ current: '2036-03-04', max: '2035-11-30' });
   `);
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -868,8 +868,8 @@ test('owner review: a rejected slot is not immediately submitted again', async (
     attempts: [3, 3, 3, 3],
     overrides: { ascFacilityId: undefined }
   });
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'stop');
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'stop');
   assert.equal(booked.length, 1);
 });
 
@@ -916,7 +916,7 @@ test('owner review: saving diagnostics cannot prevent confirmation of an accepte
 
 test('owner review: unlimited unchanged appointments keep monitoring', async () => {
   const { bot, booked } = makeBot({ appointment: UNCHANGED, attempts: [Infinity, Infinity] });
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'stop');
   assert.equal(booked.length, 1);
 });
 
@@ -931,12 +931,12 @@ test('owner review: the booking backoff lasts at least five minutes', async t =>
   t.mock.method(Date, 'now', () => now);
   const { bot, booked } = makeBot({ appointment: UNCHANGED, attempts: [3, 3, 3, 3] });
 
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'stop');
   now += 5 * 60 * 1000 - 1;
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'stop');
   assert.equal(booked.length, 1);
   now++;
-  assert.equal(await bot.bookAppointment({}, '2026-11-10'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-11-10'), 'stop');
   assert.equal(booked.length, 2);
 });
 
@@ -978,12 +978,12 @@ test('owner review: explicit monthly step-down applies after each confirmed book
     globalThis.setTimeout = (callback) => queueMicrotask(callback);
     let checks = 0;
     Bot.prototype.initialize = async () => ({});
-    Bot.prototype.checkAvailableDate = async (session, current, min, max) => {
+    Bot.prototype.checkAvailableDates = async (session, current, min, max) => {
       console.log('ceiling ' + max);
       if (++checks === 2) process.exit(0);
-      return '2035-11-20';
+      return ['2035-11-20'];
     };
-    Bot.prototype.bookAppointment = async () => true;
+    Bot.prototype.bookAppointment = async () => 'booked';
     await botCommand({ current: '2036-03-04', max: '2035-11-30', monthStepDown: true });
   `);
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -996,7 +996,7 @@ test('owner review: monthly improvement also constrains the first booking withou
     import { mock } from 'node:test';
     mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
     Bot.prototype.initialize = async () => ({});
-    Bot.prototype.checkAvailableDate = async (session, current, min, max) => {
+    Bot.prototype.checkAvailableDates = async (session, current, min, max) => {
       console.log('ceiling ' + max);
       process.exit(0);
     };
@@ -1011,7 +1011,7 @@ test('owner review: maximum date expires after local midnight, not before it', (
     import { mock } from 'node:test';
     mock.timers.enable({ apis: ['Date'], now: Date.parse('2027-04-01T03:00:00Z') });
     Bot.prototype.initialize = async () => ({});
-    Bot.prototype.checkAvailableDate = async () => {
+    Bot.prototype.checkAvailableDates = async () => {
       console.log('unexpected poll');
       process.exit(1);
     };
@@ -1101,7 +1101,7 @@ test('weekday review: weekday restrictions cannot override minimum or maximum da
 test('weekday review: forbidden interview weekdays stop before time lookups or POST', async t => {
   const { bot, booked } = makeBot({ overrides: { consulateWeekdays: [1, 3] } });
   const times = t.mock.method(bot.client, 'checkAvailableTime', async () => '08:30');
-  assert.equal(await bot.bookAppointment({}, '2026-10-27', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-10-27', '2026-11-30'), 'stop');
   assert.equal(times.mock.callCount(), 0);
   assert.equal(booked.length, 0);
 });
@@ -1112,7 +1112,7 @@ test('weekday review: interview and ASC weekday restrictions are independent', a
     appointment: 'Consular Appointment: 28 October, 2026, 08:30',
     overrides: { consulateWeekdays: [3], ascWeekdays: [1] }
   });
-  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), true);
+  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), 'booked');
   assert.equal(booked[0][5].date, '2026-10-26');
 });
 
@@ -1128,7 +1128,7 @@ test('weekday review: tries later allowed ASC days when the first has no times',
     ascQueries.push(date);
     return date === '2026-10-26' ? undefined : '07:15';
   };
-  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), true);
+  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), 'booked');
   assert.deepEqual(ascQueries, ['2026-10-26', '2026-10-27']);
   assert.deepEqual(booked[0][5], { facilityId: '60', date: '2026-10-27', time: '07:15' });
 });
@@ -1136,7 +1136,7 @@ test('weekday review: tries later allowed ASC days when the first has no times',
 test('weekday review: no allowed ASC day means no ASC time lookup and no partial POST', async t => {
   const { bot, booked } = makeBot({ ascDates: ['2026-10-24'], overrides: { ascWeekdays: [1, 2, 3, 4, 5] } });
   const times = t.mock.method(bot.client, 'checkAvailableTime', async () => '08:30');
-  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), 'unavailable');
   assert.equal(times.mock.calls.filter(call => call.arguments[2] === config.ascFacilityId).length, 0);
   assert.equal(booked.length, 0);
 });
@@ -1152,7 +1152,7 @@ test('weekday review: never falls back to a forbidden ASC day with available tim
     ascQueries.push(date);
     return date === '2026-10-24' ? '07:15' : undefined;
   };
-  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), false);
+  assert.equal(await bot.bookAppointment({}, '2026-10-28', '2026-11-30'), 'unavailable');
   assert.deepEqual(ascQueries, ['2026-10-26', '2026-10-27']);
   assert.equal(booked.length, 0);
 });
@@ -1196,4 +1196,214 @@ test('weekday review: restricted ASC weekdays require an ASC facility before log
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /ASC_FACILITY_ID is required/);
   assert.doesNotMatch(result.stdout, /unexpected login/);
+});
+
+test('candidate review: valid interview dates are returned earliest first', async () => {
+  const { bot } = makeBot({ dates: ['2026-11-02', '2026-10-28', '2027-03-10'] });
+  assert.deepEqual(await bot.checkAvailableDates({}, '2027-03-04'), ['2026-10-28', '2026-11-02']);
+});
+
+test('candidate review: falls back when the first interview has no ASC slot', async () => {
+  const { bot, booked } = makeBot({ appointment: 'Consular Appointment: 2 November, 2026, 08:30' });
+  bot.client.checkAvailableDate = async (session, schedule, facility, query) =>
+    query.includes('2026-10-28') ? [] : ['2026-10-30'];
+  assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02'], '2026-11-30'), '2026-11-02');
+  assert.equal(booked.length, 1);
+});
+
+test('candidate review: at most three unavailable interview dates are probed', async t => {
+  const { bot, booked } = makeBot();
+  const times = t.mock.method(bot.client, 'checkAvailableTime', async () => undefined);
+  assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02', '2026-11-04', '2026-11-09']), null);
+  assert.equal(times.mock.callCount(), 3);
+  assert.equal(booked.length, 0);
+});
+
+test('candidate review: a submitted but unchanged booking ends the check', async () => {
+  const { bot, booked } = makeBot({ appointment: UNCHANGED, attempts: [3, 3] });
+  assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02']), null);
+  assert.equal(booked.length, 1);
+});
+
+test('candidate review: maximum-date refusal stops rather than trying another candidate', async t => {
+  const { bot, booked } = makeBot();
+  const times = t.mock.method(bot.client, 'checkAvailableTime', async () => undefined);
+  assert.equal(await bot.bookEarliest({}, ['2026-12-01', '2026-11-10'], '2026-11-30'), null);
+  assert.equal(times.mock.callCount(), 0);
+  assert.equal(booked.length, 0);
+});
+
+test('candidate review: forbidden weekday stops rather than trying another candidate', async t => {
+  const { bot, booked } = makeBot({ overrides: { consulateWeekdays: [3] } });
+  const times = t.mock.method(bot.client, 'checkAvailableTime', async () => undefined);
+  assert.equal(await bot.bookEarliest({}, ['2026-10-27', '2026-10-28']), null);
+  assert.equal(times.mock.callCount(), 0);
+  assert.equal(booked.length, 0);
+});
+
+test('candidate review: unavailable candidates wait five minutes before time lookups repeat', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T00:00:00Z') });
+  const { bot } = makeBot();
+  const times = t.mock.method(bot.client, 'checkAvailableTime', async () => undefined);
+  const dates = ['2035-11-10', '2035-11-11'];
+  await bot.bookEarliest({}, dates);
+  assert.equal(times.mock.callCount(), 2);
+  t.mock.timers.tick(299999);
+  await bot.bookEarliest({}, dates);
+  assert.equal(times.mock.callCount(), 2);
+  t.mock.timers.tick(1);
+  await bot.bookEarliest({}, dates);
+  assert.equal(times.mock.callCount(), 4);
+});
+
+test('candidate review: a form that is not reached ends the scan without submitting', async t => {
+  const { bot, booked } = makeBot();
+  const book = t.mock.method(bot.client, 'book', async () => false);
+  assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02']), null);
+  assert.equal(book.mock.callCount(), 1);
+  assert.equal(booked.length, 0);
+});
+
+test('candidate review: a successful first candidate ends the scan', async () => {
+  const { bot, booked } = makeBot({ appointment: 'Consular Appointment: 28 October, 2026, 08:30' });
+  assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02']), '2026-10-28');
+  assert.equal(booked.length, 1);
+});
+
+test('candidate review: duplicate dates do not consume the three-candidate budget', async t => {
+  const { bot } = makeBot();
+  const times = t.mock.method(bot.client, 'checkAvailableTime', async () => undefined);
+  await bot.bookEarliest({}, ['2026-10-28', '2026-10-28', '2026-11-02', '2026-11-04']);
+  assert.deepEqual(times.mock.calls.map(call => call.arguments[3]), ['2026-10-28', '2026-11-02', '2026-11-04']);
+});
+
+test('candidate review: unavailable-date cache survives an error midway through the scan', () => {
+  const result = runCommand(`
+    import { mock } from 'node:test';
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+    globalThis.setTimeout = callback => queueMicrotask(callback);
+    let logins = 0;
+    const times = [];
+    VisaHttpClient.prototype.login = async () => { logins++; return {}; };
+    VisaHttpClient.prototype.checkAvailableDate = async () => ['2035-11-10', '2035-11-20'];
+    VisaHttpClient.prototype.checkAvailableTime = async (session, schedule, facility, date) => {
+      times.push(date);
+      if (logins === 1 && date === '2035-11-20') throw new Error('Session expired');
+      if (logins === 2) {
+        console.log(JSON.stringify({ logins, times }));
+        process.exit(0);
+      }
+      return undefined;
+    };
+    await botCommand({ current: '2036-03-04' });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), {
+    logins: 2, times: ['2035-11-10', '2035-11-20', '2035-11-20']
+  });
+});
+
+for (const monthStepDown of [false, true]) {
+  test(`candidate review: command updates state from the second booked date (monthly: ${monthStepDown})`, () => {
+    const result = runCommand(`
+      import { mock } from 'node:test';
+      mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+      globalThis.setTimeout = callback => queueMicrotask(callback);
+      let posted = null;
+      let checks = 0;
+      const select = Bot.prototype.checkAvailableDates;
+      Bot.prototype.checkAvailableDates = async function (session, current, min, max) {
+        if (++checks === 2) {
+          console.log(JSON.stringify({ current, max, posted }));
+          process.exit(0);
+        }
+        return select.call(this, session, current, min, max);
+      };
+      VisaHttpClient.prototype.login = async () => ({});
+      VisaHttpClient.prototype.checkAvailableDate = async (session, schedule, facility, query = '') =>
+        facility === '60'
+          ? query.includes('2035-11-10') ? [] : ['2035-11-15']
+          : ['2035-11-20', '2035-11-10'];
+      VisaHttpClient.prototype.checkAvailableTime = async () => '08:30';
+      VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: posted ? 2 : 3 });
+      VisaHttpClient.prototype.currentAppointment = async () => posted
+        ? fixtureAppointment('Consular Appointment: 20 November, 2035, 08:30',
+            fixtureSlot('ASC Appointment: 15 November, 2035, 08:30'))
+        : fixtureAppointment('Consular Appointment: 4 March, 2036, 07:30',
+            fixtureSlot('ASC Appointment: 28 February, 2036, 07:15'));
+      VisaHttpClient.prototype.book = async (session, schedule, facility, date, time, asc) => {
+        posted = { date, time, asc };
+        return true;
+      };
+      await botCommand({
+        current: '2036-03-04', max: '2035-11-30', target: '2035-11-15',
+        monthStepDown: ${monthStepDown}
+      });
+    `, undefined, { ASC_FACILITY_ID: '60' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), {
+      current: '2035-11-20', max: monthStepDown ? '2035-10-20' : '2035-11-30',
+      posted: {
+        date: '2035-11-20', time: '08:30',
+        asc: { facilityId: '60', date: '2035-11-15', time: '08:30' }
+      }
+    });
+  });
+}
+
+test('candidate review: uncertain submission never reaches a later interview date', async t => {
+  const { bot } = makeBot();
+  const book = t.mock.method(bot.client, 'book', async () => { throw new Error('uncertain submission'); });
+  await assert.rejects(bot.bookEarliest({}, ['2026-10-28', '2026-11-02']), /uncertain submission/);
+  assert.equal(book.mock.callCount(), 1);
+});
+
+test('candidate review: no interview time permits fallback to the next date', async () => {
+  const { bot, booked } = makeBot({ appointment: 'Consular Appointment: 2 November, 2026, 08:30' });
+  bot.client.checkAvailableTime = async (session, schedule, facility, date) =>
+    facility === config.facilityId && date === '2026-10-28' ? undefined : '08:30';
+  assert.equal(await bot.bookEarliest({}, ['2026-10-28', '2026-11-02']), '2026-11-02');
+  assert.equal(booked.length, 1);
+});
+
+for (const [description, date, maxDate, overrides, next] of [
+  ['maximum date', '2035-12-01', '2035-11-30', {}, '2035-11-10'],
+  ['weekday', '2026-10-27', undefined, { consulateWeekdays: [3] }, '2026-10-28']
+]) {
+  test(`candidate review: cached unavailable date cannot bypass the ${description} guard`, async t => {
+    const { bot, booked } = makeBot({ overrides });
+    bot.unavailableDates.set(date, Date.now() + 300000);
+    const times = t.mock.method(bot.client, 'checkAvailableTime', async () => '08:30');
+    const asc = t.mock.method(bot, 'findAscSlot', async () => null);
+    assert.equal(await bot.bookAppointment({}, date, maxDate), 'stop');
+    assert.equal(await bot.bookEarliest({}, [date, next], maxDate), null);
+    assert.equal(times.mock.callCount(), 0);
+    assert.equal(asc.mock.callCount(), 0);
+    assert.equal(booked.length, 0);
+  });
+}
+
+test('candidate review: the last candidate reports unavailable ASC and its retry deadline', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T12:00:00Z') });
+  const { bot, booked } = makeBot();
+  t.mock.method(bot, 'findAscSlot', async () => null);
+  const logs = t.mock.method(console, 'log', () => {});
+  assert.equal(await bot.bookEarliest({}, ['2035-11-10']), null);
+  assert.equal(booked.length, 0);
+  assert.ok(logs.mock.calls.some(call =>
+    /no ASC slot.*2035-11-10.*2035-01-01T12:05:00.000Z/.test(call.arguments.join(' '))));
+});
+
+test('candidate review: no configured ASC facility retains consulate-only booking', async () => {
+  const { bot, booked } = makeBot({ overrides: { ascFacilityId: undefined } });
+  assert.equal(await bot.bookEarliest({}, ['2026-11-10', '2026-11-11']), '2026-11-10');
+  assert.equal(booked.length, 1);
+  assert.equal(booked[0][5], null);
+});
+
+test('candidate review: unknown booking outcomes are surfaced rather than treated as success', async t => {
+  const { bot } = makeBot();
+  const attempt = t.mock.method(bot, 'bookAppointment', async () => true);
+  await assert.rejects(bot.bookEarliest({}, ['2026-11-10', '2026-11-11']), /Unknown booking outcome/);
+  assert.equal(attempt.mock.callCount(), 1);
 });

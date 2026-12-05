@@ -15,7 +15,8 @@ export async function botCommand(options) {
       dryRun: options.dryRun,
       bookingRetryAfter: options.bookingRetryAfter,
       emptyStreak: options.emptyStreak,
-      emptySince: options.emptySince
+      emptySince: options.emptySince,
+      unavailableDates: options.unavailableDates
     });
     let currentBookedDate = options.current;
     const targetDate = options.target;
@@ -71,7 +72,7 @@ export async function botCommand(options) {
           process.exit(0);
         }
 
-        const availableDate = await bot.checkAvailableDate(
+        const availableDates = await bot.checkAvailableDates(
           sessionHeaders,
           currentBookedDate,
           minDate,
@@ -86,16 +87,19 @@ export async function botCommand(options) {
           break;
         }
 
-        if (availableDate) {
-          const booked = await bot.bookAppointment(sessionHeaders, availableDate, maxDate);
-          options = { ...options, bookingRetryAfter: bot.bookingRetryAfter };
+        if (availableDates.length > 0) {
+          const bookedDate = await bot.bookEarliest(sessionHeaders, availableDates, maxDate);
+          options = {
+            ...options, bookingRetryAfter: bot.bookingRetryAfter,
+            unavailableDates: [...bot.unavailableDates]
+          };
 
-          if (booked) {
-            currentBookedDate = availableDate;
+          if (bookedDate) {
+            currentBookedDate = bookedDate;
 
             if (options.monthStepDown) {
-              maxDate = nextMaxDate(availableDate);
-              log(`Rescheduled to ${availableDate}. From now on only dates up to ${maxDate} count.`);
+              maxDate = nextMaxDate(bookedDate);
+              log(`Rescheduled to ${bookedDate}. From now on only dates up to ${maxDate} count.`);
             }
 
             options = {
@@ -104,8 +108,8 @@ export async function botCommand(options) {
               max: maxDate
             };
 
-            if (targetDate && availableDate <= targetDate) {
-              log(`Target date reached! Successfully booked appointment on ${availableDate}`);
+            if (targetDate && bookedDate <= targetDate) {
+              log(`Target date reached! Successfully booked appointment on ${bookedDate}`);
               process.exit(0);
             }
           }
@@ -114,6 +118,7 @@ export async function botCommand(options) {
         await sleep(config.refreshDelay);
       }
     } catch (err) {
+      options = { ...options, unavailableDates: [...bot.unavailableDates] };
       if (err instanceof BookingSubmissionError) {
         log(err.message);
         process.exit(1);

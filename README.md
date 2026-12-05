@@ -191,9 +191,19 @@ The bot will:
    - Must be before maximum date (`--max` / `MAX_DATE`) if specified
    - Must fall on an allowed interview weekday (`CONSULATE_WEEKDAYS`) if specified
    - Will exit successfully if target date (`-t`) is reached
-4. **Find an ASC slot** for the chosen interview slot when `ASC_FACILITY_ID` is set, trying returned dates on allowed ASC weekdays until a time is found (no ASC slot, no booking)
+4. **Find a bookable slot**, trying up to three interview dates per check, earliest first. When an interview has no time or no ASC slot is available for a configured ASC facility, try the next date. ASC lookups remain scoped to the selected interview slot and its allowed weekdays. Stop after any booking submission or safety refusal; a check must never submit twice.
 5. **Book** the appointment the same way the site does: confirm the scheduling limit warning, select every applicant of a group schedule, then submit
 6. **Continue** monitoring until target is reached or manually stopped
+
+### Interview-date fallback
+
+The bot considers up to three distinct valid interview dates per check, earliest first. It tries the next date only when the current date has no interview time or no ASC slot is available for the configured `ASC_FACILITY_ID`. An unset ASC facility retains the consulate-only flow; configuration absence is not an unavailable ASC slot. A safety refusal, unavailable booking form, or any submission ends that check; a scan never submits more than once. An uncertain submission still stops the bot rather than trying another date.
+
+An unavailable date is cached for five minutes before its time/ASC lookups are repeated. The cache survives re-login and errors midway through a scan. Date and weekday safety checks still run before consulting the cache. This cooldown is distinct from the global five-minute POST backoff after a proven unchanged rejection.
+
+The three-date budget limits candidate probes, not total HTTP requests: ASC search may need several allowed-day lookups. This is a conservative request bound, not an officially verified safe rate. During a candidate's cooldown the bot does not probe its time/ASC availability, so a newly opened slot on that date may wait up to five minutes to be noticed.
+
+After a confirmed fallback booking, the current date, target check, and optional monthly step-down use the date actually booked. `--max` alone remains unchanged. The multi-date selection helper returns all valid dates; the existing single-date helper remains available for callers that only need the first.
 
 ## Output Examples
 
@@ -229,6 +239,8 @@ npm test
 ```
 
 The tests run offline against stubbed clients and HTTP fixtures, with unmocked requests blocked. Date/time boundary tests use controlled clocks and timezones; no real appointments or credentials are needed.
+
+Fallback regressions cover multiple candidates, safety-stop outcomes, one POST per scan, the three-distinct-date budget, exact cache expiry, re-login preservation, and command-state updates after booking the second date.
 
 The empty-list regressions run the real monitoring command with stubbed requests and controlled timers: they check both the count and five-minute window, all 3,600 seconds without requests, history across short retries, a fresh count after cooldown, exponential login backoff, and preserved booking constraints. A repeated-cooldown test counts command entries across twenty cooldowns instead of depending on Node's internal promise counts.
 
