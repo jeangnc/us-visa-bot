@@ -319,7 +319,7 @@ test('slot confirmation: confirms the complete selected pair exactly once', asyn
   const { bot, book } = bookingWithRealConfirmation(t);
   expectGroupPage(groupPage(oldConsulate, oldAsc));
   expectGroupPage(groupPage(selectedConsulate, selectedAsc));
-  assert.equal(await bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), true);
+  assert.equal(await bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), 'booked');
   assert.equal(book.mock.callCount(), 1);
 });
 

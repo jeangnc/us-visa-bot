@@ -10,6 +10,8 @@ const isAllowedDay = (d, weekdays) => !weekdays || weekdays.includes(weekday(d))
 const BOOKING_BACKOFF_MS = 5 * 60 * 1000;
 const EMPTY_LIST_LIMIT = 3;
 const EMPTY_LIST_WINDOW_MS = 5 * 60 * 1000;
+const MAX_CANDIDATES = 3;
+const UNAVAILABLE_RETRY_MS = 5 * 60 * 1000;
 
 const isReadableSlot = slot => typeof slot?.date === 'string' &&
   typeof slot?.time === 'string' && typeof slot?.text === 'string' && slot.text.length > 0;
@@ -33,6 +35,7 @@ export class Bot {
     this.bookingRetryAfter = options.bookingRetryAfter || 0;
     this.emptyStreak = options.emptyStreak || 0;
     this.emptySince = options.emptySince ?? null;
+    this.unavailableDates = new Map(options.unavailableDates || []);
     this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password);
   }
 
@@ -47,6 +50,10 @@ export class Bot {
   }
 
   async checkAvailableDate(sessionHeaders, currentBookedDate, minDate, maxDate) {
+    return (await this.checkAvailableDates(sessionHeaders, currentBookedDate, minDate, maxDate))[0] ?? null;
+  }
+
+  async checkAvailableDates(sessionHeaders, currentBookedDate, minDate, maxDate) {
     const currentTs = parseDate(currentBookedDate, 'Current date');
     const minTs = minDate ? parseDate(minDate, 'Minimum date') : null;
     const maxTs = maxDate ? parseMaxDate(maxDate) : null;
@@ -60,7 +67,7 @@ export class Bot {
       if (this.emptyStreak === 0) this.emptySince = Date.now();
       this.emptyStreak += 1;
       log(`no dates available (${this.emptyStreak} in a row)`);
-      return null;
+      return [];
     }
 
     this.emptyStreak = 0;
@@ -93,48 +100,79 @@ export class Bot {
 
     if (goodDates.length === 0) {
       log("no good dates found after filtering");
-      return null;
+      return [];
     }
 
-    // Sort dates and return the earliest one
     goodDates.sort();
-    const earliestDate = goodDates[0];
-
-    log(`found ${goodDates.length} good dates: ${goodDates.join(', ')}, using earliest: ${earliestDate}`);
-    return earliestDate;
+    log(`found ${goodDates.length} good dates: ${goodDates.join(', ')}`);
+    return goodDates;
   }
 
-  // Returns false when nothing was submitted; exits when a submitted booking isn't confirmed
+  async bookEarliest(sessionHeaders, dates, maxDate) {
+    for (const [date, retryAt] of this.unavailableDates) {
+      if (retryAt <= Date.now()) this.unavailableDates.delete(date);
+    }
+    const candidates = [...new Set(dates)].slice(0, MAX_CANDIDATES);
+    for (const [i, date] of candidates.entries()) {
+      const result = await this.bookAppointment(sessionHeaders, date, maxDate);
+      switch (result) {
+        case 'booked':
+          return date;
+        case 'stop':
+          return null;
+        case 'unavailable':
+          if (i < candidates.length - 1) {
+            log(`${date} cannot be booked right now, trying ${candidates[i + 1]}`);
+          }
+          break;
+        default:
+          throw new Error(`Unknown booking outcome: ${result}`);
+      }
+    }
+    return null;
+  }
+
+  // Only 'unavailable' permits another candidate; submission or safety refusal ends the check.
   async bookAppointment(sessionHeaders, date, maxDate) {
     const { scheduleId, facilityId, ascFacilityId } = this.config;
     const maxTs = maxDate ? parseMaxDate(maxDate) : null;
 
     if (Date.now() < this.bookingRetryAfter) {
       log(`booking submissions paused until ${new Date(this.bookingRetryAfter).toISOString()}`);
-      return false;
+      return 'stop';
     }
 
     if (maxTs !== null && toTs(date) > maxTs) {
       log(`Refusing to book ${date} because it is after max date (${maxDate})`);
-      return false;
+      return 'stop';
     }
 
     if (!isAllowedDay(date, this.config.consulateWeekdays)) {
       log(`Refusing to book ${date} because ${WEEKDAYS[weekday(date)]} is not an allowed interview weekday`);
-      return false;
+      return 'stop';
     }
 
+    const retryAt = this.unavailableDates.get(date);
+    if (retryAt > Date.now()) {
+      log(`unavailable date ${date} paused until ${new Date(retryAt).toISOString()}`);
+      return 'unavailable';
+    }
+    this.unavailableDates.delete(date);
     const time = await this.client.checkAvailableTime(sessionHeaders, scheduleId, facilityId, date);
 
     if (!time) {
       log(`no available time slots for date ${date}`);
-      return false;
+      this.unavailableDates.set(date, Date.now() + UNAVAILABLE_RETRY_MS);
+      return 'unavailable';
     }
 
     const asc = ascFacilityId ? await this.findAscSlot(sessionHeaders, date, time) : null;
 
     if (ascFacilityId && !asc) {
-      return false;
+      const nextRetry = Date.now() + UNAVAILABLE_RETRY_MS;
+      this.unavailableDates.set(date, nextRetry);
+      log(`no ASC slot for interview ${date} ${time}; retry after ${new Date(nextRetry).toISOString()}`);
+      return 'unavailable';
     }
 
     const summary = `${date} ${time}${asc ? ` + ASC ${asc.date} ${asc.time}` : ''}`;
@@ -150,12 +188,12 @@ export class Bot {
     const submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
 
     if (!submitted) {
-      return false;
+      return 'stop';
     }
 
     if (this.dryRun) {
       log(`[DRY RUN] booked ${summary}`);
-      return true;
+      return 'booked';
     }
 
     // Confirm against what the site actually shows; stop whenever the outcome is unclear
@@ -172,7 +210,7 @@ export class Bot {
         matchesSlot(appointment.consulate, { date, time }) &&
         (!asc || matchesSlot(appointment.asc, asc))) {
       log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
-      return true;
+      return 'booked';
     }
 
     const sameLimit = attemptsBefore.kind === 'limited' &&
@@ -188,7 +226,7 @@ export class Bot {
 
     this.bookingRetryAfter = Date.now() + BOOKING_BACKOFF_MS;
     log(`booking ${summary} was not applied: the appointment and limit state are unchanged. Booking submissions paused for at least 5 minutes.`);
-    return false;
+    return 'stop';
   }
 
   // The ASC slot must be booked together, otherwise the site drops the existing ASC appointment
