@@ -4,7 +4,40 @@ dotenv.config();
 
 export const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
-// An invalid setting quoted with line breaks and control characters escaped, so it can't forge log lines
+export const MIN_REFRESH_DELAY = 60;
+
+export function parseRefreshDelay(value) {
+  const parts = String(value).split('-').map(part => part.trim());
+  const [min, max = min] = parts.map(Number);
+  if (parts.length > 2 || parts.some(part => part === '') ||
+      !Number.isFinite(min) || !Number.isFinite(max) || min < 0 ||
+      max < min || max * 1000 > 2147483647) {
+    throw new RangeError(`REFRESH_DELAY must be seconds or a range such as 60-90 within the supported timer limit; got ${shown(value)}`);
+  }
+  return {
+    min: Math.max(min, MIN_REFRESH_DELAY),
+    max: Math.max(max, MIN_REFRESH_DELAY),
+    raised: min < MIN_REFRESH_DELAY
+  };
+}
+
+function positiveInteger(value, name) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  const result = Number(text);
+  if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(result)) {
+    throw new RangeError(`${name} must be a positive safe integer`);
+  }
+  return result;
+}
+
+function boolean(value, name) {
+  const text = String(value ?? '').trim().toLowerCase();
+  if (['', 'false', '0', 'no'].includes(text)) return false;
+  if (['true', '1', 'yes'].includes(text)) return true;
+  throw new RangeError(`${name} must be true or false`);
+}
+
 export const shown = value => JSON.stringify(String(value))
   .replace(/[\u007f-\u009f\u2028\u2029]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 
@@ -29,27 +62,6 @@ function parseFacilityIds(value) {
   return [...new Set(ids)];
 }
 
-// A number of seconds, or a min-max range picked at random each time; never under MIN_REFRESH_DELAY
-export const MIN_REFRESH_DELAY = 60;
-export function parseRefreshDelay(value) {
-  const parts = String(value).split('-').map(part => part.trim());
-  const [min, max = min] = parts.map(Number);
-  if (parts.length > 2 || parts.some(part => part === '') || !Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max < min) {
-    console.error(`REFRESH_DELAY must be seconds (e.g. 240) or a range (e.g. 60-120); got ${shown(value)}`);
-    process.exit(1);
-  }
-  return { min: Math.max(min, MIN_REFRESH_DELAY), max: Math.max(max, MIN_REFRESH_DELAY), raised: min < MIN_REFRESH_DELAY };
-}
-
-function parseRequestCap(value) {
-  const cap = Number(value);
-  if (!Number.isInteger(cap) || cap < 1) {
-    console.error(`DAILY_REQUEST_CAP must be a whole number of requests above 0; got ${shown(value)}`);
-    process.exit(1);
-  }
-  return cap;
-}
-
 export function getConfig() {
   const facilityIds = parseFacilityIds(process.env.FACILITY_ID);
   const config = {
@@ -64,7 +76,9 @@ export function getConfig() {
     consulateWeekdays: parseWeekdays(process.env.CONSULATE_WEEKDAYS, 'CONSULATE_WEEKDAYS'),
     ascWeekdays: parseWeekdays(process.env.ASC_WEEKDAYS, 'ASC_WEEKDAYS'),
     refreshDelay: parseRefreshDelay(process.env.REFRESH_DELAY || '60'),
-    dailyRequestCap: parseRequestCap(process.env.DAILY_REQUEST_CAP || 1500)
+    stopAfterBooking: boolean(process.env.STOP_AFTER_BOOKING, 'STOP_AFTER_BOOKING'),
+    maxBookings: positiveInteger(process.env.MAX_BOOKINGS, 'MAX_BOOKINGS'),
+    dailyRequestCap: positiveInteger(process.env.DAILY_REQUEST_CAP, 'DAILY_REQUEST_CAP') ?? 1500
   };
 
   validateConfig(config);

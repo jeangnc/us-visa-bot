@@ -477,11 +477,15 @@ test('accepts a real leap day as the max date', async () => {
 function runCommand(script, cwd, env = {}) {
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import { botCommand } from ${JSON.stringify(new URL('../src/commands/bot.js', import.meta.url).href)};
+    import { RequestBudget } from ${JSON.stringify(new URL('../src/lib/budget.js', import.meta.url).href)};
+    import { RunControl } from ${JSON.stringify(new URL('../src/lib/run-control.js', import.meta.url).href)};
     import { Bot } from ${JSON.stringify(new URL('../src/lib/bot.js', import.meta.url).href)};
     import { VisaHttpClient } from ${JSON.stringify(new URL('../src/lib/client.js', import.meta.url).href)};
     import { Response } from ${JSON.stringify(import.meta.resolve('node-fetch'))};
     import nock from ${JSON.stringify(import.meta.resolve('nock'))};
     nock.disableNetConnect();
+    RequestBudget.open = async () => ({ failure: null, cap: 1500, used: () => 0, admit: async () => {} });
+    RunControl.open = async () => new RunControl({ directory: process.cwd() });
     const fixtureSlot = ${fixtureSlot.toString()};
     const fixtureAppointment = ${fixtureAppointment.toString()};
     ${script}
@@ -498,6 +502,10 @@ function runCommand(script, cwd, env = {}) {
       MAX_DATE: '',
       CONSULATE_WEEKDAYS: 'all',
       ASC_WEEKDAYS: 'all',
+      STOP_AFTER_BOOKING: '',
+      MAX_BOOKINGS: '',
+      DAILY_REQUEST_CAP: '',
+      REFRESH_DELAY: '60',
       ...env
     },
     encoding: 'utf8',
@@ -568,19 +576,19 @@ test('keeps looking when the booking was not applied and no attempt was spent', 
 test('stops when the booking was not applied but the attempt counter changed', async (t) => {
   stubExit(t);
   const { bot } = makeBot({ appointment: UNCHANGED, attempts: [3, 2] });
-  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /Booking outcome is uncertain/);
 });
 
 test('stops when the attempt counter cannot be read', async (t) => {
   stubExit(t);
   const { bot } = makeBot({ appointment: UNCHANGED, attempts: [null, null] });
-  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /Booking outcome is uncertain/);
 });
 
 test('stops when the result cannot be verified', async (t) => {
   stubExit(t);
   const { bot } = makeBot({ appointment: new Error('socket hang up') });
-  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /exit 1/);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10', '2026-11-30'), /Booking outcome is uncertain/);
 });
 
 const page = (html, session) => new Response(
@@ -628,8 +636,8 @@ for (const failure of ['post', 'response']) {
       VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
       VisaHttpClient.prototype.currentAppointment = async () => {
         if (posts === 0) return fixtureAppointment('Consular Appointment: 4 March, 2036, 07:30');
-        console.log('unexpected confirmation');
-        process.exit(0);
+        console.log('verification after ambiguous submission');
+        return null;
       };
       VisaHttpClient.prototype._anonymousRequest = async () => new Response(
         ${JSON.stringify(FORM)},
@@ -653,7 +661,8 @@ for (const failure of ['post', 'response']) {
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.equal((result.stdout.match(/^POST /gm) || []).length, 1, result.stdout + result.stderr);
     assert.equal((result.stdout.match(/^login$/gm) || []).length, 1, result.stdout + result.stderr);
-    assert.match(result.stdout, /Check the site manually before restarting/);
+    assert.match(result.stdout + result.stderr, /Check the site manually before restarting/);
+    assert.match(result.stdout, /verification after ambiguous submission/);
     assert.doesNotMatch(result.stdout, /unexpected confirmation/);
   });
 }
@@ -876,7 +885,7 @@ test('owner review: a rejected slot is not immediately submitted again', async (
 test('owner review: unreadable confirmation markup prevents a POST', async t => {
   stubExit(t);
   const { bot, booked } = makeBot({ previousAppointment: '' });
-  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /exit 1/);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /existing appointment/);
   assert.equal(booked.length, 0);
 });
 
@@ -923,7 +932,7 @@ test('owner review: unlimited unchanged appointments keep monitoring', async () 
 test('owner review: unexpected appointment changes never qualify for a safe retry', async t => {
   stubExit(t);
   const { bot } = makeBot({ appointment: 'Consular Appointment: 5 March, 2027, 07:30', attempts: [3, 3] });
-  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /exit 1/);
+  await assert.rejects(bot.bookAppointment({}, '2026-11-10'), /Booking outcome is uncertain/);
 });
 
 test('owner review: the booking backoff lasts at least five minutes', async t => {
@@ -1372,7 +1381,7 @@ for (const [description, date, maxDate, overrides, next] of [
 ]) {
   test(`candidate review: cached unavailable date cannot bypass the ${description} guard`, async t => {
     const { bot, booked } = makeBot({ overrides });
-    bot.unavailableDates.set(date, Date.now() + 300000);
+    bot.unavailableDates.set(`${bot.config.facilityId} ${date}`, Date.now() + 300000);
     const times = t.mock.method(bot.client, 'checkAvailableTime', async () => '08:30');
     const asc = t.mock.method(bot, 'findAscSlot', async () => null);
     assert.equal(await bot.bookAppointment({}, date, maxDate), 'stop');
@@ -1430,5 +1439,6 @@ for (const [refreshDelay, expected] of [['100-200', 125000], ['5-20', 60000]]) {
     `, undefined, { REFRESH_DELAY: refreshDelay });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [expected, expected]);
+    if (refreshDelay === '5-20') assert.match(result.stdout, /below the 60s floor/);
   });
 }

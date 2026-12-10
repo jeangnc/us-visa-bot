@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { beforeEach, test } from 'node:test';
 import nock from 'nock';
-import { VisaHttpClient } from '../src/lib/client.js';
+import { BookingSubmissionError, VisaHttpClient } from '../src/lib/client.js';
+import { RequestBudget, BudgetExhaustedError } from '../src/lib/budget.js';
+import { RunControl, StopRequestedError } from '../src/lib/run-control.js';
 import { Bot } from '../src/lib/bot.js';
 
 const origin = 'https://ais.usvisa-info.com';
@@ -218,7 +221,7 @@ function expectGroupPage(body, status = 200) {
     .reply(status, body, { 'Set-Cookie': '_yatri_session=group; Path=/' });
 }
 
-function bookingWithRealConfirmation(t, stableCounter = false) {
+function bookingWithRealConfirmation(t, stableCounter = false, ambiguousSubmission = false) {
   const bot = new Bot({
     countryCode: 'test', scheduleId: '123', facilityId: '456',
     ascFacilityId: '60', consulateWeekdays: [2], ascWeekdays: [2]
@@ -227,7 +230,11 @@ function bookingWithRealConfirmation(t, stableCounter = false) {
   t.mock.method(client, 'checkAvailableDate', async () => ['2026-10-27']);
   t.mock.method(client, 'checkAvailableTime', async () => '08:30');
   let submissions = 0;
-  const book = t.mock.method(client, 'book', async () => { submissions++; return true; });
+  const book = t.mock.method(client, 'book', async () => {
+    submissions++;
+    if (ambiguousSubmission) throw new BookingSubmissionError('Ambiguous submitted response');
+    return true;
+  });
   t.mock.method(client, 'remainingAttempts', async () => ({
     kind: 'limited', remaining: stableCounter || submissions === 0 ? 3 : 2
   }));
@@ -310,7 +317,7 @@ for (const [description, consulate, asc] of [
     const { bot, book } = bookingWithRealConfirmation(t);
     expectGroupPage(groupPage(oldConsulate, oldAsc));
     expectGroupPage(groupPage(consulate, asc));
-    await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /exit 1/);
+    await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /Booking outcome is uncertain/);
     assert.equal(book.mock.callCount(), 1);
   });
 }
@@ -327,7 +334,7 @@ test('slot confirmation: an unreadable existing ASC prevents a paired POST', asy
   t.mock.method(process, 'exit', code => { throw new Error(`exit ${code}`); });
   const { bot, book } = bookingWithRealConfirmation(t);
   expectGroupPage(groupPage(oldConsulate, null));
-  await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /exit 1/);
+  await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /existing appointment/);
   assert.equal(book.mock.callCount(), 0);
 });
 
@@ -336,5 +343,227 @@ test('slot confirmation: an ASC-only change is not an unchanged rejected booking
   const { bot } = bookingWithRealConfirmation(t, true);
   expectGroupPage(groupPage(oldConsulate, oldAsc));
   expectGroupPage(groupPage(oldConsulate, 'ASC Appointment: 1 March, 2027, 07:15 Sao Paulo'));
-  await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /exit 1/);
+  await assert.rejects(bot.bookAppointment(headers, '2026-11-10', '2026-11-30'), /Booking outcome is uncertain/);
 });
+
+test('operations HTTP: redirect hops and failed attempts are each admitted exactly once', async () => {
+  let attempts = 0;
+  client.budget = { admit: async () => { attempts++; } };
+  nock(origin).get('/start').reply(302, '', { Location: '/end' }).get('/end').reply(200, 'ok');
+  assert.equal(await (await client._anonymousRequest(origin + '/start')).text(), 'ok');
+  nock(origin).get('/broken').replyWithError('offline failure');
+  await assert.rejects(client._anonymousRequest(origin + '/broken'), /offline failure/);
+  assert.equal(attempts, 3);
+});
+
+for (const status of [302, 303, 307, 308]) {
+  test(`operations HTTP: nonbooking POST redirect ${status} preserves expected method/body semantics`, async () => {
+    const scope = nock(origin).post('/submit', { value: 'sample' }).reply(status, '', { Location: '/end' });
+    if ([302, 303].includes(status)) scope.get('/end').reply(200, 'ok');
+    else scope.post('/end', { value: 'sample' }).reply(200, 'ok');
+    assert.equal((await client._submitForm(origin + '/submit', {}, { value: 'sample' })).status, 200);
+  });
+}
+
+test('operations HTTP: cross-origin GET redirects strip session and authentication headers', async () => {
+  nock(origin).get('/start').reply(302, '', { Location: 'https://other.invalid/end' });
+  nock('https://other.invalid')
+    .get('/end')
+    .matchHeader('Cookie', value => !value)
+    .matchHeader('Authorization', value => !value)
+    .matchHeader('X-CSRF-Token', value => !value)
+    .reply(200, 'ok');
+  await client._anonymousRequest(origin + '/start', {
+    Cookie: '_yatri_session=fake', Authorization: 'Bearer fake', 'X-CSRF-Token': 'fake'
+  });
+});
+
+test('operations HTTP: a budget exhausted before POST does not become an uncertain submitted booking', async () => {
+  let admissions = 0;
+  client.control = new RunControl({ directory: tmpdir() });
+  client.budget = { admit: async () => {
+    if (++admissions === 2) throw new BudgetExhaustedError(Date.now() + 1000);
+  } };
+  nock(origin).get(`${prefix}/schedule/123/appointment`).query(true)
+    .reply(200, appointmentForm, { 'Set-Cookie': '_yatri_session=form; Path=/' });
+  await assert.rejects(client.book(headers, '123', '456', '2030-06-01', '09:00'), BudgetExhaustedError);
+  assert.equal(client.control.submitted, false);
+});
+
+test('operations HTTP: a stop received before POST prevents submission', async () => {
+  client.control = new RunControl({ directory: tmpdir() });
+  client.budget = { admit: async () => client.control.requestStop() };
+  await assert.rejects(client._submitFormWithRedirect(origin + '/appointment', {}, {}), StopRequestedError);
+  assert.equal(client.control.submitted, false);
+});
+
+test('operations HTTP: submitted booking verification may exceed allowance but another booking cannot', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'visa-critical-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  client.budget = await RequestBudget.open(1, { file: join(directory, 'budget.json') });
+  client.control = new RunControl({ directory });
+  nock(origin).post('/appointment', {}).reply(200, 'accepted');
+  await client._submitFormWithRedirect(origin + '/appointment', {}, {});
+  assert.equal(client.control.submitted, true);
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc));
+  assert.equal((await client.currentAppointment(headers, '123')).asc.date, '2026-10-27');
+  assert.equal(client.budget.requests.length, 3);
+  client.control.submitted = false;
+  await assert.rejects(client._anonymousRequest(origin + '/new-work'), BudgetExhaustedError);
+});
+
+test('operations HTTP: booking redirects that would replay POST are fatal, not automatic resubmissions', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'visa-redirect-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  client.control = new RunControl({ directory });
+  let attempts = 0;
+  client.budget = { admit: async () => { attempts++; } };
+  nock(origin).get(`${prefix}/schedule/123/appointment`).query(true)
+    .reply(200, appointmentForm, { 'Set-Cookie': '_yatri_session=form; Path=/' })
+    .post(`${prefix}/schedule/123/appointment`)
+    .reply(307, '', { Location: `${prefix}/schedule/123/appointment` });
+  await assert.rejects(client.book(headers, '123', '456', '2030-06-01', '09:00'), BookingSubmissionError);
+  assert.equal(attempts, 2, 'The form GET and one POST are the only allowed attempts');
+});
+
+test('operations logout: uses the returned cookie and proves same-origin sign-in redirect', async () => {
+  client.sessionHeaders = { ...headers };
+  nock(origin).get(`${prefix}/users/sign_out`)
+    .reply(302, '', { Location: `${prefix}/users/sign_in`, 'Set-Cookie': '_yatri_session=ended; Path=/' })
+    .get(`${prefix}/account`).matchHeader('Cookie', '_yatri_session=ended')
+    .reply(302, '', { Location: `${prefix}/users/sign_in` });
+  assert.equal((await client.logout()).confirmed, true);
+  assert.equal(client.sessionHeaders, null);
+});
+
+test('operations logout: missing Set-Cookie preserves the known cookie for verification', async () => {
+  client.sessionHeaders = { ...headers };
+  nock(origin).get(`${prefix}/users/sign_out`).reply(200, 'out')
+    .get(`${prefix}/account`).matchHeader('Cookie', headers.Cookie)
+    .reply(302, '', { Location: `${prefix}/users/sign_in` });
+  assert.equal((await client.logout()).confirmed, true);
+});
+
+for (const location of ['https://other.invalid/en-test/niv/users/sign_in', '/unexpected']) {
+  test(`operations logout: rejects unrecognized confirmation redirect ${location}`, async () => {
+    client.sessionHeaders = { ...headers };
+    nock(origin).get(`${prefix}/users/sign_out`).reply(200, 'out')
+      .get(`${prefix}/account`).reply(302, '', { Location: location });
+    assert.equal((await client.logout()).confirmed, false);
+  });
+}
+
+test('operations logout: failed sign-out is not confirmed or retried', async () => {
+  client.sessionHeaders = { ...headers };
+  nock(origin).get(`${prefix}/users/sign_out`).reply(503, 'unavailable');
+  const result = await client.logout();
+  assert.equal(result.confirmed, false);
+  assert.match(result.detail, /503/);
+});
+
+test('operations HTTP: a hanging response hits the request deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const body = new PassThrough();
+  body.write('partial response');
+  t.after(() => body.destroy());
+  const scope = nock(origin).get('/slow').reply(200, body);
+  const requested = new Promise(resolve => scope.on('request', resolve));
+  let settled = false;
+  const result = client._anonymousRequest(origin + '/slow').then(
+    () => { settled = true; return null; },
+    error => { settled = true; return error; }
+  );
+  await requested;
+  t.mock.timers.tick(59999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  assert.equal((await result).code, 'ETIMEDOUT');
+});
+
+test('operations HTTP: login retains session cookies that arrived on a redirect hop', async () => {
+  nock(origin).get(`${prefix}/users/sign_in`)
+    .reply(302, '', { Location: `${prefix}/login-page`, 'Set-Cookie': '_yatri_session=anonymous; Path=/' })
+    .get(`${prefix}/login-page`).matchHeader('Cookie', '_yatri_session=anonymous')
+    .reply(200, '<meta name="csrf-token" content="fake-token">')
+    .post(`${prefix}/users/sign_in`).matchHeader('Cookie', '_yatri_session=anonymous')
+    .reply(302, '', { Location: `${prefix}/account`, 'Set-Cookie': '_yatri_session=authenticated; Path=/' })
+    .get(`${prefix}/account`).matchHeader('Cookie', '_yatri_session=authenticated')
+    .reply(200, 'account');
+  assert.equal((await client.login()).Cookie, '_yatri_session=authenticated');
+});
+
+test('operations logout: a stopping run with exhausted allowance can still verify logout', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'visa-logout-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  client.budget = await RequestBudget.open(1, { file: join(directory, 'budget.json') });
+  await client.budget.admit();
+  client.control = new RunControl({ directory });
+  client.control.requestStop();
+  client.sessionHeaders = { ...headers };
+  nock(origin).get(`${prefix}/users/sign_out`).reply(200, 'out')
+    .get(`${prefix}/account`).reply(302, '', { Location: `${prefix}/users/sign_in` });
+  assert.equal((await client.logout()).confirmed, true);
+  assert.equal(client.budget.requests.length, 3);
+});
+
+test('operations logout: the entire sequence has one sixty-second deadline', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  client.sessionHeaders = { ...headers };
+  const body = new PassThrough();
+  body.write('partial response');
+  t.after(() => body.destroy());
+  const scope = nock(origin).get(`${prefix}/users/sign_out`).reply(200, body);
+  const requested = new Promise(resolve => scope.on('request', resolve));
+  let settled = false;
+  const result = client.logout().then(outcome => { settled = true; return outcome; });
+  await requested;
+  t.mock.timers.tick(59999);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  t.mock.timers.tick(1);
+  const outcome = await result;
+  assert.equal(outcome.confirmed, false);
+  assert.match(outcome.detail, /failed/);
+});
+
+test('review proof: ambiguous submitted response still verifies the actual selected pair once', async t => {
+  const { bot, book } = bookingWithRealConfirmation(t, false, true);
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc));
+  assert.equal(await bot.bookAppointment(headers, '2026-11-10'), 'booked');
+  assert.equal(book.mock.callCount(), 1);
+});
+
+test('review proof: an ambiguous response with unchanged appointments stays fatal without resubmission', async t => {
+  const { bot, book } = bookingWithRealConfirmation(t, true, true);
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  await assert.rejects(bot.bookAppointment(headers, '2026-11-10'), /Booking outcome is uncertain/);
+  assert.equal(book.mock.callCount(), 1);
+});
+
+test('review proof: a stop after POST starts does not abort its response read', async () => {
+  client.control = new RunControl({ directory: tmpdir() });
+  nock(origin).post('/submitted', {}).reply(() => {
+    client.control.requestStop();
+    return [200, 'response still readable'];
+  });
+  const response = await client._submitFormWithRedirect(origin + '/submitted', {}, {});
+  assert.equal(await response.text(), 'response still readable');
+});
+
+test('review proof: successful login emits a completion event without account or cookie data', async t => {
+  const events = t.mock.method(console, 'log', () => {});
+  nock(origin).get(`${prefix}/users/sign_in`)
+    .reply(200, '<meta name="csrf-token" content="fake">', cookieHeaders())
+    .post(`${prefix}/users/sign_in`).reply(200, 'account', cookieHeaders());
+  await client.login();
+  const completed = events.mock.calls.map(call => call.arguments.join(' ')).filter(text => text.includes('Login completed'));
+  assert.equal(completed.length, 1);
+  assert.doesNotMatch(completed[0], /ci@example|fake-password|_yatri_session|fake-session/);
+});
+
+function cookieHeaders() {
+  return { 'Set-Cookie': '_yatri_session=fake-session; Path=/' };
+}

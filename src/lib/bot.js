@@ -1,8 +1,7 @@
-import { VisaHttpClient } from './client.js';
+import { BookingSubmissionError, VisaHttpClient } from './client.js';
 import { WEEKDAYS } from './config.js';
 import { log, sleep, parseDate, parseMaxDate } from './utils.js';
 import { facilityName } from './facilities.js';
-import { RequestBudget } from './budget.js';
 
 // Based on https://github.com/jeangnc/us-visa-bot/issues/51: a hard ceiling so limited
 // reschedule attempts are never spent on dates that are only slightly earlier
@@ -36,6 +35,8 @@ const isReadableAppointment = (appointment, requireAsc) =>
 const matchesSlot = (actual, expected) =>
   isReadableSlot(actual) && actual.date === expected.date && actual.time === expected.time;
 
+export class BookingVerificationError extends Error {}
+
 // Subtract a calendar month, clamping days such as March 31 to February's last day.
 export function nextMaxDate(date) {
   const d = new Date(toTs(date));
@@ -52,17 +53,17 @@ export class Bot {
     this.emptyStreak = options.emptyStreak || 0;
     this.emptySince = options.emptySince ?? null;
     this.unavailableDates = new Map(options.unavailableDates || []);
-    this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password);
+    this.control = options.control;
+    this.client = new VisaHttpClient(this.config.countryCode, this.config.email, this.config.password, {
+      budget: options.budget, control: options.control
+    });
+    this.budget = options.budget;
     this.facilityIds = this.config.facilityIds || [this.config.facilityId];
-    this.dateFacilities = new Map(); // date -> consulate it was offered at, from the latest round
-    // Counts every request the client sends, booking included, in a rolling 24 hours
-    this.budget = options.budget ?? (this.config.dailyRequestCap ? RequestBudget.shared(this.config.dailyRequestCap) : null);
-    if (this.budget) this.client.onRequest = () => this.budget.record();
+    this.dateFacilities = new Map();
   }
 
   async initialize() {
     log('Initializing visa bot...');
-    await this.budget?.wait(2); // sign-in page + form submit
     return await this.client.login();
   }
 
@@ -92,8 +93,11 @@ export class Bot {
     let anyDates = false;
     this.dateFacilities = new Map();
     for (const [i, facilityId] of facilities.entries()) {
-      if (i > 0) await sleep(FACILITY_GAP_MIN + Math.random() * (FACILITY_GAP_MAX - FACILITY_GAP_MIN));
-      await this.budget?.wait();
+      if (i > 0) {
+        const delay = FACILITY_GAP_MIN + Math.random() * (FACILITY_GAP_MAX - FACILITY_GAP_MIN);
+        await (this.control?.wait(delay) ?? sleep(delay));
+      }
+      this.control?.throwIfStopped();
       const at = several ? `${facilityName(this.config.countryCode, facilityId)}(${facilityId}): ` : '';
       const dates = await this.client.checkAvailableDate(
         sessionHeaders,
@@ -204,19 +208,19 @@ export class Bot {
       const paused = this._isPaused(this._facilityFor(date), date);
       const result = await this.bookAppointment(sessionHeaders, date, maxDate);
       switch (result) {
-        case 'booked':
-          return date;
-        case 'stop':
-          return null;
-        case 'unavailable':
-          if (!paused) probes += 1;
-          if (probes === MAX_CANDIDATES) return null;
-          if (i < candidates.length - 1) {
-            log(`${date} cannot be booked right now, trying ${candidates[i + 1]}`);
-          }
-          break;
-        default:
-          throw new Error(`Unknown booking outcome: ${result}`);
+      case 'booked':
+        return date;
+      case 'stop':
+        return null;
+      case 'unavailable':
+        if (!paused) probes += 1;
+        if (probes === MAX_CANDIDATES) return null;
+        if (i < candidates.length - 1) {
+          log(`${date} cannot be booked right now, trying ${candidates[i + 1]}`);
+        }
+        break;
+      default:
+        throw new Error(`Unknown booking outcome: ${result}`);
       }
     }
     return null;
@@ -224,102 +228,119 @@ export class Bot {
 
   // Only 'unavailable' permits another candidate; submission or safety refusal ends the check.
   async bookAppointment(sessionHeaders, date, maxDate) {
-    const { scheduleId, ascFacilityId } = this.config;
-    const facilityId = this._facilityFor(date);
-    const maxTs = maxDate ? parseMaxDate(maxDate) : null;
-
-    if (Date.now() < this.bookingRetryAfter) {
-      log(`booking submissions paused until ${new Date(this.bookingRetryAfter).toISOString()}`);
-      return 'stop';
-    }
-
-    if (maxTs !== null && toTs(date) > maxTs) {
-      log(`Refusing to book ${date} because it is after max date (${maxDate})`);
-      return 'stop';
-    }
-
-    if (!isAllowedDay(date, this.config.consulateWeekdays)) {
-      log(`Refusing to book ${date} because ${WEEKDAYS[weekday(date)]} is not an allowed interview weekday`);
-      return 'stop';
-    }
-
-    const pause = pauseKey(facilityId, date);
-    const retryAt = this.unavailableDates.get(pause);
-    if (retryAt > Date.now()) {
-      log(`unavailable date ${date} paused until ${new Date(retryAt).toISOString()}`);
-      return 'unavailable';
-    }
-    this.unavailableDates.delete(pause);
-    const time = await this.client.checkAvailableTime(sessionHeaders, scheduleId, facilityId, date);
-
-    if (!time) {
-      log(`no available time slots for date ${date}`);
-      this.unavailableDates.set(pause, Date.now() + UNAVAILABLE_RETRY_MS);
-      return 'unavailable';
-    }
-
-    const asc = ascFacilityId ? await this.findAscSlot(sessionHeaders, date, time) : null;
-
-    if (ascFacilityId && !asc) {
-      const nextRetry = Date.now() + UNAVAILABLE_RETRY_MS;
-      this.unavailableDates.set(pause, nextRetry);
-      log(`no ASC slot for interview ${date} ${time}; retry after ${new Date(nextRetry).toISOString()}`);
-      return 'unavailable';
-    }
-
-    const where = this.facilityIds.length > 1 ? ` in ${facilityName(this.config.countryCode, facilityId)}` : '';
-    const summary = `${date} ${time}${where}${asc ? ` + ASC ${asc.date} ${asc.time}` : ''}`;
-    log(`booking ${summary}`);
-
-    const appointmentBefore = this.dryRun ? null : await this.client.currentAppointment(sessionHeaders, scheduleId);
-    if (!this.dryRun && !isReadableAppointment(appointmentBefore, Boolean(asc))) {
-      log('Cannot read the existing appointment with this page layout; not posting. Check the site manually before restarting.');
-      process.exit(1);
-    }
-
-    const attemptsBefore = this.dryRun ? null : await this.client.remainingAttempts(sessionHeaders, scheduleId);
-    const submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
-
-    if (!submitted) {
-      return 'stop';
-    }
-
-    if (this.dryRun) {
-      log(`[DRY RUN] booked ${summary}`);
-      return 'booked';
-    }
-
-    // Confirm against what the site actually shows; stop whenever the outcome is unclear
-    let appointment, attemptsAfter;
     try {
-      appointment = await this.client.currentAppointment(sessionHeaders, scheduleId);
-      attemptsAfter = await this.client.remainingAttempts(sessionHeaders, scheduleId);
-    } catch (err) {
-      log(`could not verify booking ${summary} (${err.message}). Check the site manually before restarting.`);
-      process.exit(1);
-    }
+      const { scheduleId, ascFacilityId } = this.config;
+      const facilityId = this._facilityFor(date);
+      const maxTs = maxDate ? parseMaxDate(maxDate) : null;
 
-    if (isReadableAppointment(appointment, Boolean(asc)) &&
+      if (Date.now() < this.bookingRetryAfter) {
+        log(`booking submissions paused until ${new Date(this.bookingRetryAfter).toISOString()}`);
+        return 'stop';
+      }
+
+      if (maxTs !== null && toTs(date) > maxTs) {
+        log(`Refusing to book ${date} because it is after max date (${maxDate})`);
+        return 'stop';
+      }
+
+      if (!isAllowedDay(date, this.config.consulateWeekdays)) {
+        log(`Refusing to book ${date} because ${WEEKDAYS[weekday(date)]} is not an allowed interview weekday`);
+        return 'stop';
+      }
+
+      const pause = pauseKey(facilityId, date);
+      const retryAt = this.unavailableDates.get(pause);
+      if (retryAt > Date.now()) {
+        log(`unavailable date ${date} paused until ${new Date(retryAt).toISOString()}`);
+        return 'unavailable';
+      }
+      this.unavailableDates.delete(pause);
+      const time = await this.client.checkAvailableTime(sessionHeaders, scheduleId, facilityId, date);
+
+      if (!time) {
+        log(`no available time slots for date ${date}`);
+        this.unavailableDates.set(pause, Date.now() + UNAVAILABLE_RETRY_MS);
+        return 'unavailable';
+      }
+
+      const asc = ascFacilityId ? await this.findAscSlot(sessionHeaders, date, time) : null;
+
+      if (ascFacilityId && !asc) {
+        const nextRetry = Date.now() + UNAVAILABLE_RETRY_MS;
+        this.unavailableDates.set(pause, nextRetry);
+        log(`no ASC slot for interview ${date} ${time}; retry after ${new Date(nextRetry).toISOString()}`);
+        return 'unavailable';
+      }
+
+      const where = this.facilityIds.length > 1 ? ` in ${facilityName(this.config.countryCode, facilityId)}` : '';
+      const summary = `${date} ${time}${where}${asc ? ` + ASC ${asc.date} ${asc.time}` : ''}`;
+      log(`booking ${summary}`);
+
+      const appointmentBefore = this.dryRun ? null : await this.client.currentAppointment(sessionHeaders, scheduleId);
+      if (!this.dryRun && !isReadableAppointment(appointmentBefore, Boolean(asc))) {
+        log('Cannot read the existing appointment with this page layout; not posting. Check the site manually before restarting.');
+        throw new BookingVerificationError('Cannot read the existing appointment; no booking submitted');
+      }
+
+      const attemptsBefore = this.dryRun ? null : await this.client.remainingAttempts(sessionHeaders, scheduleId);
+      let submitted, submissionError;
+      try {
+        submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
+      } catch (error) {
+        if (!(error instanceof BookingSubmissionError)) throw error;
+        submissionError = error;
+        log('Submitted response is ambiguous; reading actual appointments without resubmitting');
+      }
+
+      if (!submitted && !submissionError) {
+        return 'stop';
+      }
+
+      if (this.dryRun) {
+        if (submissionError) throw submissionError;
+        log(`[DRY RUN] booked ${summary}`);
+        return 'booked';
+      }
+
+      // Confirm against what the site actually shows; stop whenever the outcome is unclear
+      let appointment, attemptsAfter;
+      try {
+        appointment = await this.client.currentAppointment(sessionHeaders, scheduleId);
+        attemptsAfter = await this.client.remainingAttempts(sessionHeaders, scheduleId);
+      } catch (err) {
+        log(`could not verify booking ${summary} (${err.message}). Check the site manually before restarting.`);
+        throw new BookingVerificationError('Booking outcome is uncertain; check the site before restarting', { cause: err });
+      }
+
+      if (isReadableAppointment(appointment, Boolean(asc)) &&
         matchesSlot(appointment.consulate, { date, time }) &&
         (!asc || matchesSlot(appointment.asc, asc))) {
-      log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
-      return 'booked';
-    }
+        log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
+        return 'booked';
+      }
 
-    const sameLimit = attemptsBefore.kind === 'limited' &&
+      if (submissionError) {
+        log(`booking NOT confirmed for ${summary} after an ambiguous submitted response. Check the site manually before restarting.`);
+        throw new BookingVerificationError('Booking outcome is uncertain; check the site before restarting', { cause: submissionError });
+      }
+
+      const sameLimit = attemptsBefore.kind === 'limited' &&
       attemptsAfter.kind === 'limited' && attemptsBefore.remaining === attemptsAfter.remaining;
-    const noLimit = attemptsBefore.kind === 'unlimited' && attemptsAfter.kind === 'unlimited';
-    const unchanged = isReadableAppointment(appointment, Boolean(asc)) &&
+      const noLimit = attemptsBefore.kind === 'unlimited' && attemptsAfter.kind === 'unlimited';
+      const unchanged = isReadableAppointment(appointment, Boolean(asc)) &&
       appointment.consulate.text === appointmentBefore.consulate.text &&
       (appointment.asc?.text ?? null) === (appointmentBefore.asc?.text ?? null);
-    if (!unchanged || (!sameLimit && !noLimit)) {
-      log(`booking NOT confirmed for ${summary}: appointment changed or is unreadable, attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
-      process.exit(1);
-    }
+      if (!unchanged || (!sameLimit && !noLimit)) {
+        log(`booking NOT confirmed for ${summary}: appointment changed or is unreadable, attempts ${JSON.stringify(attemptsBefore)} -> ${JSON.stringify(attemptsAfter)}. Check the site manually before restarting.`);
+        throw new BookingVerificationError('Booking outcome is uncertain; check the site before restarting');
+      }
 
-    this.bookingRetryAfter = Date.now() + BOOKING_BACKOFF_MS;
-    log(`booking ${summary} was not applied: the appointment and limit state are unchanged. Booking submissions paused for at least 5 minutes.`);
-    return 'stop';
+      this.bookingRetryAfter = Date.now() + BOOKING_BACKOFF_MS;
+      log(`booking ${summary} was not applied: the appointment and limit state are unchanged. Booking submissions paused for at least 5 minutes.`);
+      return 'stop';
+    } finally {
+      if (this.control) this.control.submitted = false;
+    }
   }
 
   // The ASC slot must be booked together, otherwise the site drops the existing ASC appointment

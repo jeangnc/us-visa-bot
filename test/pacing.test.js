@@ -2,13 +2,15 @@ import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
+import * as storage from 'node:fs/promises';
 import fs, { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import nock from 'nock';
 import { Bot } from '../src/lib/bot.js';
-import { BudgetError, RequestBudget } from '../src/lib/budget.js';
+import { BudgetExhaustedError, BudgetStateError, RequestBudget } from '../src/lib/budget.js';
+import { RunControl, StopRequestedError } from '../src/lib/run-control.js';
 import { VisaHttpClient } from '../src/lib/client.js';
 
 const UNCHANGED = { date: '2027-03-04', time: '07:30', text: 'Consular Appointment: 4 March, 2027, 07:30' };
@@ -163,15 +165,36 @@ test('pacing review: the request count persists and ages out after 24 hours', as
   const file = join(dir, 'budget.json');
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T00:00:00Z') });
 
-  const budget = new RequestBudget(2, file);
-  budget.record();
-  budget.record();
-  budget.release();
-  const restarted = new RequestBudget(2, file);
+  const budget = await RequestBudget.open(2, { file });
+  await budget.admit();
+  await budget.admit();
+  const restarted = await RequestBudget.open(2, { file });
   assert.equal(restarted.used(), 2, 'a restart keeps the count');
-  restarted.release();
   t.mock.timers.tick(24 * 3600 * 1000 + 1);
-  assert.equal(new RequestBudget(2, file).used(), 0);
+  assert.equal((await RequestBudget.open(2, { file })).used(), 0);
+});
+
+test('operations merge: upgrading the main ledger preserves its spent allowance', async t => {
+  const file = await budgetFile(t);
+  const stamps = [Date.now() - 1000, Date.now()];
+  writeFileSync(file, JSON.stringify(stamps));
+  const budget = await RequestBudget.open(2, { file });
+  assert.equal(budget.used(), 2);
+  await assert.rejects(budget.admit(), BudgetExhaustedError);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { version: 1, requests: stamps });
+});
+
+test('operations merge: stopping prevents the next consulate request', async () => {
+  const control = new RunControl({ directory: tmpdir() });
+  const bot = new Bot(config, { control });
+  const polled = [];
+  bot.client.checkAvailableDate = async (_headers, _schedule, facility) => {
+    polled.push(facility);
+    control.requestStop();
+    return [];
+  };
+  await assert.rejects(bot.checkAvailableDates({}, '2027-03-04', null, null), StopRequestedError);
+  assert.equal(polled.length, 1);
 });
 
 async function budgetFile(t) {
@@ -188,94 +211,87 @@ for (const [name, content] of [
   test(`pacing review: a budget file with ${name} stops checks instead of starting from zero`, async t => {
     const file = await budgetFile(t);
     writeFileSync(file, content);
-    const budget = new RequestBudget(500, file);
-    await assert.rejects(budget.wait(), BudgetError);
-    assert.doesNotThrow(() => budget.record(), 'counting a request already sent never throws');
+    await assert.rejects(RequestBudget.open(500, { file }), BudgetStateError);
     assert.equal(readFileSync(file, 'utf8'), content, 'the unreadable file is left for the user to inspect');
   });
 }
 
-test('pacing review: a failed save stops later checks, keeps the last good file and never interrupts recording', async t => {
+test('pacing review: a failed save stops later checks, keeps the last good file and permits safety completion', async t => {
   const file = await budgetFile(t);
-  const budget = new RequestBudget(500, file);
-  budget.record();
-  const rename = t.mock.method(fs, 'renameSync', () => { throw new Error('disk full'); });
-  assert.doesNotThrow(() => budget.record());
-  await assert.rejects(budget.wait(), /cannot save .*disk full/);
-  rename.mock.restore();
-  assert.deepEqual(fs.readdirSync(join(file, '..')).sort(), ['budget.json', 'budget.json.lock'], 'no temporary file is left behind');
-
-  budget.release();
-  const reloaded = new RequestBudget(500, file);
+  const budget = await RequestBudget.open(500, { file });
+  await budget.admit();
+  budget.storage = { ...storage, rename: async () => { throw new Error('disk full'); } };
+  await budget.admit({ critical: true });
+  await assert.rejects(budget.admit(), BudgetStateError);
+  assert.deepEqual(fs.readdirSync(join(file, '..')).sort(), ['budget.json'], 'no temporary file is left behind');
+  const reloaded = await RequestBudget.open(500, { file });
   assert.equal(reloaded.used(), 1, 'the reload sees the last complete save');
-  await reloaded.wait();
+  await reloaded.admit();
 });
 
 test('pacing review: a second budget on the same file is refused, so two bots cannot spend one allowance', async t => {
+  let control;
+  t.after(() => control?.close());
   const file = await budgetFile(t);
-  const first = new RequestBudget(500, file);
-  const second = new RequestBudget(500, file);
-  await assert.rejects(second.wait(), /another bot \(pid \d+\) is using/);
-  first.record();
-  second.record();
-  first.record();
-  first.release();
-  assert.equal(new RequestBudget(500, file).used(), 2, 'only the owner wrote the file');
+  control = await RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` });
+  assert.equal(Number(readFileSync(`${file}.lock`, 'utf8')), process.pid, 'older main processes recognize the live owner');
+  const first = await RequestBudget.open(500, { file });
+  await assert.rejects(RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` }), /Another bot/);
+  await first.admit();
+  await first.admit();
+  assert.equal((await RequestBudget.open(500, { file })).used(), 2, 'only the owner wrote the file');
 });
 
-test('pacing review: another running process holding the budget is refused; a lock left by a stopped one is taken over', async t => {
+test('pacing review: running and stale ledger locks both require the previous owner to be checked', async t => {
   const file = await budgetFile(t);
-  const owner = new RequestBudget(500, file);
+  const owner = await RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` });
   const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
-    import { RequestBudget } from ${JSON.stringify(new URL('../src/lib/budget.js', import.meta.url).href)};
-    await new RequestBudget(500, ${JSON.stringify(file)}).wait().then(() => console.log('ran'), err => console.log(err.message));
+    import { RunControl } from ${JSON.stringify(new URL('../src/lib/run-control.js', import.meta.url).href)};
+    await RunControl.open({ directory: ${JSON.stringify(join(file, '..'))}, legacyFile: ${JSON.stringify(`${file}.lock`)} })
+      .then(() => { throw new Error('unexpected ownership'); }, err => console.log(err.message));
   `], { encoding: 'utf8', timeout: 15000 });
-  assert.match(child.stdout, new RegExp(`another bot \\(pid ${process.pid}\\)`));
-  owner.release();
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /Another bot/);
+  await owner.close();
 
   const stopped = spawnSync(process.execPath, ['-e', '']).pid;
   writeFileSync(`${file}.lock`, String(stopped));
-  const next = new RequestBudget(500, file);
-  await next.wait();
-  assert.equal(readFileSync(`${file}.lock`, 'utf8'), String(process.pid));
+  await assert.rejects(RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` }), /request-budget lock/);
+  assert.equal(readFileSync(`${file}.lock`, 'utf8'), String(stopped));
+  assert.equal(existsSync(join(file, '..', '.bot-run.lock')), false, 'failed acquisition releases only its own new lock');
 });
 
 test('pacing review: the bot shares one budget across its restarts', async t => {
   const file = await budgetFile(t);
-  const a = RequestBudget.shared(500, file);
-  const b = RequestBudget.shared(800, file);
-  t.after(() => a.release());
-  assert.equal(a, b);
-  assert.equal(a.cap, 800);
-  await a.wait();
+  const budget = await RequestBudget.open(500, { file });
+  const a = makeBot({ budget }).bot;
+  const b = makeBot({ budget }).bot;
+  assert.equal(a.budget, b.budget);
+  await budget.admit();
+  assert.equal(b.budget.used(), 1);
 });
 
-test('pacing review: a full cap waits before checking but never holds up a booking in progress', async t => {
+test('pacing review: a full cap pauses monitoring admissions but never holds up safety completion', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'visa-budget-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2035-01-01T00:00:00Z') });
-  const budget = new RequestBudget(1, join(dir, 'budget.json'));
-  budget.record();
-
-  budget.record(); // recording is never refused, even over the cap
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2035-01-01T00:00:00Z') });
+  const budget = await RequestBudget.open(1, { file: join(dir, 'budget.json') });
+  await budget.admit();
+  await budget.admit({ critical: true });
   assert.equal(budget.used(), 2);
-
-  let waited = false;
-  budget.wait().then(() => { waited = true; });
-  for (let j = 0; j < 20; j++) await Promise.resolve();
+  await assert.rejects(budget.admit(), BudgetExhaustedError);
   t.mock.timers.tick(23 * 3600 * 1000);
-  for (let j = 0; j < 20; j++) await Promise.resolve();
-  assert.equal(waited, false, 'still waiting for the oldest requests to age out');
+  await assert.rejects(budget.admit(), BudgetExhaustedError);
   t.mock.timers.tick(3600 * 1000 + 1001);
-  for (let j = 0; j < 20; j++) await Promise.resolve();
-  assert.equal(waited, true);
+  await budget.admit();
+  assert.equal(budget.used(), 1);
 });
 
 test('pacing review: every request the client sends is counted, booking included', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'visa-budget-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, 'budget.json');
-  const bot = new Bot({ ...config, facilityIds: ['89'], email: 'ci@example.invalid', password: 'fake' }, { budget: new RequestBudget(500, file) });
+  const bot = new Bot({ ...config, facilityIds: ['89'], email: 'ci@example.invalid', password: 'fake' }, { budget: await RequestBudget.open(500, { file }) });
 
   nock('https://ais.usvisa-info.com')
     .get('/en-ca/niv/schedule/1/appointment/days/89.json')
@@ -284,7 +300,7 @@ test('pacing review: every request the client sends is counted, booking included
   assert.deepEqual(await bot.checkAvailableDates({}, '2027-03-04', null, null), ['2027-01-01']);
   assert.equal(bot.budget.used(), 1);
   assert.ok(existsSync(file));
-  assert.equal(JSON.parse(readFileSync(file, 'utf8')).length, 1);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).requests.length, 1);
 });
 
 test('pacing review: each redirect hop and failed attempt is counted, and a booking POST is sent once', async () => {
@@ -357,9 +373,9 @@ test('pacing review: an unusable request budget stops the bot instead of retryin
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
     import { botCommand } from ${src('commands/bot.js')};
     import { Bot } from ${src('lib/bot.js')};
-    import { BudgetError } from ${src('lib/budget.js')};
+    import { BudgetStateError } from ${src('lib/budget.js')};
     let logins = 0;
-    Bot.prototype.initialize = async () => { logins++; throw new BudgetError('request budget unusable: test'); };
+    Bot.prototype.initialize = async () => { logins++; throw new BudgetStateError('request budget unusable: test'); };
     process.on('exit', () => console.log('logins=' + logins));
     await botCommand({ current: '2027-03-04' });
   `], {
@@ -373,7 +389,7 @@ test('pacing review: an unusable request budget stops the bot instead of retryin
     }
   });
   assert.equal(result.status, 1, result.stdout + result.stderr);
-  assert.match(result.stdout, /request budget unusable: test/);
+  assert.match(result.stderr, /request budget unusable: test/);
   assert.match(result.stdout, /logins=1/);
 });
 
@@ -405,8 +421,8 @@ for (const [name, env, message] of [
   ['a non-numeric consulate ID', { FACILITY_ID: '89,Toronto' }, /FACILITY_ID must be one or more numeric IDs/],
   ['a refresh range that runs backwards', { REFRESH_DELAY: '300-100' }, /REFRESH_DELAY must be seconds/],
   ['a refresh delay that is not a number', { REFRESH_DELAY: 'often' }, /REFRESH_DELAY must be seconds/],
-  ['a request cap of zero', { DAILY_REQUEST_CAP: '0' }, /DAILY_REQUEST_CAP must be a whole number/],
-  ['a fractional request cap', { DAILY_REQUEST_CAP: '1.5' }, /DAILY_REQUEST_CAP must be a whole number/]
+  ['a request cap of zero', { DAILY_REQUEST_CAP: '0' }, /DAILY_REQUEST_CAP must be a positive safe integer/],
+  ['a fractional request cap', { DAILY_REQUEST_CAP: '1.5' }, /DAILY_REQUEST_CAP must be a positive safe integer/]
 ]) {
   test(`pacing review: ${name} stops before login`, () => {
     const result = runConfig(env);

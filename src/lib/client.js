@@ -1,8 +1,10 @@
-import fetch from "node-fetch";
+import fetch, { Headers, Response } from "node-fetch";
 import * as cheerio from 'cheerio';
 import { writeFile } from 'node:fs/promises';
 import { log, parseDate } from './utils.js';
 import { getBaseUri } from './config.js';
+import { BudgetExhaustedError, BudgetStateError } from './budget.js';
+import { StopRequestedError } from './run-control.js';
 
 const MONTHS = [
   'january', 'february', 'march', 'april', 'may', 'june',
@@ -20,10 +22,15 @@ const COMMON_HEADERS = {
 export class BookingSubmissionError extends Error {}
 
 export class VisaHttpClient {
-  constructor(countryCode, email, password) {
+  constructor(countryCode, email, password, { budget = null, control = null, timeoutMs = 60000 } = {}) {
     this.baseUri = getBaseUri(countryCode);
     this.email = email;
     this.password = password;
+    this.budget = budget;
+    this.control = control;
+    this.timeoutMs = timeoutMs;
+    this.sessionHeaders = null;
+    this.lastCookie = null;
   }
 
   // Public API methods
@@ -41,11 +48,14 @@ export class VisaHttpClient {
       'commit': 'Sign In'
     };
 
-    return this._submitForm(`${this.baseUri}/users/sign_in`, anonymousHeaders, loginData)
-      .then(res => ({
-        ...anonymousHeaders,
-        'Cookie': this._extractRelevantCookies(res)
-      }));
+    const response = await this._submitForm(`${this.baseUri}/users/sign_in`, anonymousHeaders, loginData);
+    if (!response.ok) throw new Error(`Login failed: HTTP ${response.status}`);
+    this.sessionHeaders = {
+      ...anonymousHeaders,
+      Cookie: this._extractRelevantCookies(response, this.lastCookie ?? anonymousHeaders.Cookie)
+    };
+    log('Login completed; session cookie retained');
+    return this.sessionHeaders;
   }
 
   // `query` scopes ASC lookups to a consulate slot: &consulate_id=..&consulate_date=..&consulate_time=..
@@ -160,6 +170,10 @@ export class VisaHttpClient {
       res = await this._submitFormWithRedirect(url, page.headers, bookingData);
       html = await res.text();
     } catch (cause) {
+      if (!this.control?.submitted &&
+          (cause instanceof BudgetExhaustedError || cause instanceof BudgetStateError || cause instanceof StopRequestedError)) {
+        throw cause;
+      }
       throw new BookingSubmissionError(
         `Booking submission outcome is uncertain (${cause.message}). Check the site manually before restarting.`,
         { cause }
@@ -176,16 +190,111 @@ export class VisaHttpClient {
     return true;
   }
 
-  // Private request methods. Each passes _countRequest as the agent: node-fetch resolves a function
-  // agent once per request it sends, redirect hops and failed attempts included, so onRequest sees
-  // every HTTP request without the requests themselves changing (it returns no agent: the default one).
-  _countRequest = () => {
-    this.onRequest?.();
-  };
+  async logout() {
+    if (!this.sessionHeaders) return { confirmed: false, detail: 'No known authenticated session; logout not attempted' };
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), 60000);
+    try {
+      const out = await this._request(`${this.baseUri}/users/sign_out`, {
+        redirect: 'manual', headers: this.sessionHeaders, signal: deadline.signal
+      }, { cleanup: true });
+      if (!out.ok && !(out.status >= 300 && out.status < 400)) {
+        return { confirmed: false, detail: `Sign-out answered HTTP ${out.status}` };
+      }
+      const check = await this._request(`${this.baseUri}/account`, {
+        redirect: 'manual', headers: this.sessionHeaders, signal: deadline.signal
+      }, { cleanup: true });
+      const location = check.headers.get('location');
+      const target = location && new URL(location, this.baseUri);
+      const expected = new URL(`${this.baseUri}/users/sign_in`);
+      const confirmed = check.status >= 300 && check.status < 400 &&
+        target?.origin === expected.origin && target.pathname === expected.pathname;
+      if (confirmed) this.sessionHeaders = null;
+      return { confirmed, detail: confirmed ? 'Account redirects to sign-in' : `Account sign-out not confirmed (HTTP ${check.status})` };
+    } catch (error) {
+      return { confirmed: false, detail: `Logout check failed: ${error.message}` };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 
+  async _request(url, options = {}, { bookingPost = false, cleanup = false } = {}) {
+    let target = new URL(url);
+    let method = options.method || 'GET';
+    let body = options.body;
+    const headers = new Headers(options.headers);
+    if (this.sessionHeaders?.Cookie && headers.has('cookie')) headers.set('cookie', this.sessionHeaders.Cookie);
+    const mode = options.redirect || 'follow';
+
+    for (let hop = 0; hop <= 20; hop++) {
+      const critical = cleanup || Boolean(this.control?.submitted);
+      if (!critical) this.control?.throwIfStopped();
+      await this.budget?.admit({ critical });
+      if (!critical) this.control?.throwIfStopped();
+      this.onRequest?.();
+      if (bookingPost) this.control && (this.control.submitted = true);
+      const timeout = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => { timedOut = true; timeout.abort(); }, this.timeoutMs);
+      const signals = [timeout.signal, options.signal];
+      if (!cleanup && !this.control?.submitted) signals.push(this.control?.signal);
+      let response, bytes;
+      try {
+        response = await fetch(target.href, {
+          ...options, method, body, headers, redirect: 'manual',
+          signal: AbortSignal.any(signals.filter(Boolean))
+        });
+        bytes = await response.arrayBuffer();
+      } catch (error) {
+        if (timedOut) throw Object.assign(new Error('Website response timed out'), { code: 'ETIMEDOUT', cause: error });
+        if (!cleanup && !this.control?.submitted && this.control?.stopping) throw this.control.signal.reason;
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const cookie = this._responseCookie(response);
+      if (cookie !== null) {
+        headers.set('cookie', cookie);
+        if (target.origin === new URL(this.baseUri).origin) {
+          this.lastCookie = cookie;
+          if (this.sessionHeaders) this.sessionHeaders.Cookie = cookie;
+        }
+      }
+      const location = response.headers.get('location');
+      const redirected = [301, 302, 303, 307, 308].includes(response.status) && location;
+      if (!redirected || mode === 'manual') {
+        return new Response(Buffer.from(bytes), {
+          status: response.status, statusText: response.statusText,
+          headers: response.headers, url: target.href
+        });
+      }
+      if (mode === 'error') throw new Error('Unexpected redirect');
+      if (hop === 20) throw new Error('Website redirect limit exceeded');
+      if (bookingPost && [307, 308].includes(response.status)) {
+        throw new Error('Booking POST redirect would repeat submission; check the site before restarting');
+      }
+      const next = new URL(location, target);
+      if (!['http:', 'https:'].includes(next.protocol)) throw new Error('Unsupported website redirect protocol');
+      if (response.status === 303 && method !== 'HEAD' || [301, 302].includes(response.status) && method === 'POST') {
+        method = 'GET';
+        body = undefined;
+        headers.delete('content-type');
+        headers.delete('content-length');
+        bookingPost = false;
+      }
+      if (next.origin !== target.origin) {
+        if (body !== undefined) throw new Error('Refusing to forward form data to another origin');
+        for (const name of ['authorization', 'cookie', 'cookie2', 'x-csrf-token']) headers.delete(name);
+      }
+      target = next;
+    }
+    throw new Error('Website redirect limit exceeded');
+  }
+
+  // Private request methods
   async _anonymousRequest(url, headers = {}) {
-    return fetch(url, {
-      agent: this._countRequest,
+    return this._request(url, {
       headers: {
         "User-Agent": "",
         "Accept": "*/*",
@@ -197,8 +306,7 @@ export class VisaHttpClient {
   }
 
   async _jsonRequest(url, headers = {}) {
-    return fetch(url, {
-      agent: this._countRequest,
+    return this._request(url, {
       headers: {
         ...headers,
         "Accept": "application/json",
@@ -211,8 +319,7 @@ export class VisaHttpClient {
   }
 
   async _submitForm(url, headers = {}, formData = {}) {
-    return fetch(url, {
-      agent: this._countRequest,
+    return this._request(url, {
       method: "POST",
       headers: {
         ...headers,
@@ -223,8 +330,7 @@ export class VisaHttpClient {
   }
 
   async _submitFormWithRedirect(url, headers = {}, formData = {}) {
-    return fetch(url, {
-      agent: this._countRequest,
+    return this._request(url, {
       method: "POST",
       redirect: "follow",
       headers: {
@@ -232,7 +338,7 @@ export class VisaHttpClient {
         'Content-Type': 'application/x-www-form-urlencoded'
       },
       body: new URLSearchParams(formData)
-    });
+    }, { bookingPost: true });
   }
 
   // Private utility methods
@@ -295,9 +401,18 @@ export class VisaHttpClient {
     return result;
   }
 
-  _extractRelevantCookies(res) {
-    const parsedCookies = this._parseCookies(res.headers.get('set-cookie'));
-    return `_yatri_session=${parsedCookies['_yatri_session']}`;
+  _responseCookie(res) {
+    for (const cookie of res.headers.raw()['set-cookie'] || []) {
+      const match = cookie.match(/(?:^|;\s*)_yatri_session=([^;]*)/);
+      if (match) return `_yatri_session=${match[1]}`;
+    }
+    return null;
+  }
+
+  _extractRelevantCookies(res, fallback = this.sessionHeaders?.Cookie ?? this.lastCookie) {
+    const cookie = this._responseCookie(res) ?? fallback;
+    if (!cookie) throw new Error('Session cookie is unreadable');
+    return cookie;
   }
 
   _parseCookies(cookies) {
