@@ -4,10 +4,12 @@ import { log, sleep } from './utils.js';
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 const STATE_FILE = new URL('../../.request-budget.json', import.meta.url);
 
-// Rolling 24h request counter, persisted so restarts don't reset it
+// Rolling 24h request counter, persisted so restarts don't reset it.
+// Every request is recorded; only sign-in and availability checks wait for room.
 export class RequestBudget {
-  constructor(cap) {
+  constructor(cap, file = STATE_FILE) {
     this.cap = cap;
+    this.file = file;
     this.stamps = this._load();
   }
 
@@ -16,8 +18,8 @@ export class RequestBudget {
     return this.stamps.length;
   }
 
-  // Blocks until a request slot is free, then records it
-  async take(n = 1) {
+  // Blocks until n more requests fit under the cap
+  async wait(n = 1) {
     this._prune();
     while (this.stamps.length + n > this.cap) {
       const waitMs = this.stamps[0] + WINDOW_MS - Date.now() + 1000;
@@ -25,13 +27,11 @@ export class RequestBudget {
       await sleep(waitMs / 1000);
       this._prune();
     }
-    this.record(n);
   }
 
-  // Counts requests without ever waiting (used for booking)
-  record(n = 1) {
-    const now = Date.now();
-    for (let i = 0; i < n; i++) this.stamps.push(now);
+  // Counts a request that was sent, without ever waiting (a booking in progress is never held up)
+  record() {
+    this.stamps.push(Date.now());
     this._save();
   }
 
@@ -42,7 +42,7 @@ export class RequestBudget {
 
   _load() {
     try {
-      return JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')).filter(Number.isFinite);
+      return JSON.parse(fs.readFileSync(this.file, 'utf8')).filter(Number.isFinite).sort((a, b) => a - b);
     } catch {
       return [];
     }
@@ -50,7 +50,7 @@ export class RequestBudget {
 
   _save() {
     try {
-      fs.writeFileSync(STATE_FILE, JSON.stringify(this.stamps));
+      fs.writeFileSync(this.file, JSON.stringify(this.stamps));
     } catch (err) {
       log(`budget save failed: ${err.message}`);
     }

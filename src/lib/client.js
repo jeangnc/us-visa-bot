@@ -1,7 +1,13 @@
 import fetch from "node-fetch";
-import cheerio from 'cheerio';
-import { log } from './utils.js';
+import * as cheerio from 'cheerio';
+import { writeFile } from 'node:fs/promises';
+import { log, parseDate } from './utils.js';
 import { getBaseUri } from './config.js';
+
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december'
+];
 
 // Common headers
 const COMMON_HEADERS = {
@@ -10,6 +16,8 @@ const COMMON_HEADERS = {
   'Connection': 'keep-alive',
   'Cache-Control': 'no-store'
 };
+
+export class BookingSubmissionError extends Error {}
 
 export class VisaHttpClient {
   constructor(countryCode, email, password) {
@@ -40,59 +48,137 @@ export class VisaHttpClient {
       }));
   }
 
-  async checkAvailableDate(headers, scheduleId, facilityId) {
-    const url = `${this.baseUri}/schedule/${scheduleId}/appointment/days/${facilityId}.json?appointments[expedite]=false`;
-    
+  // `query` scopes ASC lookups to a consulate slot: &consulate_id=..&consulate_date=..&consulate_time=..
+  async checkAvailableDate(headers, scheduleId, facilityId, query = '') {
+    const url = `${this.baseUri}/schedule/${scheduleId}/appointment/days/${facilityId}.json?appointments[expedite]=false${query}`;
+
     return this._jsonRequest(url, headers)
       .then(data => data.map(item => item.date));
   }
 
-  async checkAvailableTime(headers, scheduleId, facilityId, date) {
-    const url = `${this.baseUri}/schedule/${scheduleId}/appointment/times/${facilityId}.json?date=${date}&appointments[expedite]=false`;
-    
+  async checkAvailableTime(headers, scheduleId, facilityId, date, query = '') {
+    const url = `${this.baseUri}/schedule/${scheduleId}/appointment/times/${facilityId}.json?date=${date}&appointments[expedite]=false${query}`;
+
     return this._jsonRequest(url, headers)
       .then(data => data['business_times'][0] || data['available_times'][0]);
   }
 
-  async book(headers, scheduleId, facilityId, date, time) {
+  // Only a complete, recognized form without a warning establishes the no-counter flow.
+  async remainingAttempts(headers, scheduleId) {
+    const response = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers);
+    if (!response.ok) {
+      log(`remaining-attempt counter is unreadable: HTTP ${response.status}`);
+      return { kind: 'unknown' };
+    }
+    const { $ } = await this._loadPage(response);
+    const text = $('body').text();
+    const match = text.match(/You have (\d+) remaining attempt/);
+    if (match) return { kind: 'limited', remaining: Number(match[1]) };
+
+    const form = $('#appointment-form');
+    if (!/remaining attempt/i.test(text) &&
+        form.find('#appointments_consulate_appointment_facility_id').length &&
+        form.find('input[name="authenticity_token"]').val() &&
+        form.find('#appointments_submit').length) {
+      return { kind: 'unlimited' };
+    }
+
+    log('remaining-attempt counter is unreadable on this page');
+    return { kind: 'unknown' };
+  }
+
+  // Return recognized slots as ISO dates, 24-hour times, and normalized display text.
+  async currentAppointment(headers, scheduleId) {
+    const actionsResponse = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/continue_actions`, headers);
+    if (!actionsResponse.ok) {
+      log(`appointment actions are unreadable: HTTP ${actionsResponse.status}`);
+      return null;
+    }
+    const actions = await this._loadPage(actionsResponse);
+    const groupHref = actions.$('a[href*="/groups/"]').attr('href');
+    if (!groupHref) return null;
+
+    const response = await this._anonymousRequest(new URL(groupHref, this.baseUri).href, actions.headers);
+    if (!response.ok) {
+      log(`appointment details are unreadable: HTTP ${response.status}`);
+      return null;
+    }
+    const { $ } = await this._loadPage(response);
+    const consulate = this._appointmentSlot($, '.consular-appt');
+    if (!consulate) return null;
+    return { consulate, asc: this._appointmentSlot($, '.asc-appt') };
+  }
+
+  // Returns true when the form was submitted (or would be, in dry-run); confirmation is up to the caller
+  async book(headers, scheduleId, facilityId, date, time, asc = null, dryRun = false) {
     const url = `${this.baseUri}/schedule/${scheduleId}/appointment`;
 
-    const bookingHeaders = await this._anonymousRequest(url, headers)
-      .then(response => this._extractHeaders(response));
+    // Same GET forms the browser walks: limit warning ("I understand") -> applicant picker -> reschedule form
+    let page = await this._anonymousRequest(`${url}?confirmed_limit_message=1&commit=Continue`, headers)
+      .then(response => this._loadPage(response));
 
+    // Group schedules: select every applicant, "Continue" stores the selection in the session
+    const applicants = page.$('input[name="applicants[]"]').map((_, el) => page.$(el).val()).get();
+    if (applicants.length > 0) {
+      log(`group schedule, selecting applicants: ${applicants.join(', ')}`);
+      const query = new URLSearchParams([
+        ...applicants.map(id => ['applicants[]', id]),
+        ['confirmed_limit_message', '1'],
+        ['commit', 'Continue']
+      ]);
+      page = await this._anonymousRequest(`${url}?${query}`, page.headers)
+        .then(response => this._loadPage(response));
+    }
+
+    if (page.$('#appointments_consulate_appointment_facility_id').length === 0) {
+      log('reschedule form not reached, not posting');
+      return false;
+    }
+
+    // Mirror the form exactly: its own token and the submit button value
     const bookingData = {
-      'utf8': '✓',
-      'authenticity_token': bookingHeaders['X-CSRF-Token'],
+      'authenticity_token': page.$('#appointment-form input[name="authenticity_token"]').val() || page.headers['X-CSRF-Token'],
       'confirmed_limit_message': '1',
       'use_consulate_appointment_capacity': 'true',
       'appointments[consulate_appointment][facility_id]': facilityId,
       'appointments[consulate_appointment][date]': date,
       'appointments[consulate_appointment][time]': time,
-      'appointments[asc_appointment][facility_id]': '',
-      'appointments[asc_appointment][date]': '',
-      'appointments[asc_appointment][time]': ''
+      'appointments[asc_appointment][facility_id]': asc?.facilityId ?? '',
+      'appointments[asc_appointment][date]': asc?.date ?? '',
+      'appointments[asc_appointment][time]': asc?.time ?? '',
+      'commit': page.$('#appointments_submit').val() || 'Reschedule'
     };
 
-    return this._submitFormWithRedirect(url, bookingHeaders, bookingData);
-  }
-
-  // Consular appointments listed on the account page, e.g. "12 August, 2027, 07:40"
-  // -> [{ date: '2027-08-12', time: '07:40' }]
-  async consularAppointments(headers) {
-    const res = await fetch(`${this.baseUri}/account`, { headers: { ...headers, 'Accept': 'text/html' } });
-    const $ = cheerio.load(await res.text());
-    if (res.url.includes('/users/sign_in')) throw new Error('session expired');
-    const months = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
-    const found = [];
-    for (const [, d, month, y, time] of $('.consular-appt').text().matchAll(/(\d{1,2}) ([A-Za-z]+),? (\d{4}),? (\d{1,2}:\d{2})/g)) {
-      const m = months.indexOf(month.toLowerCase());
-      if (m >= 0) found.push({ date: `${y}-${String(m + 1).padStart(2, '0')}-${d.padStart(2, '0')}`, time: time.padStart(5, '0') });
+    if (dryRun) {
+      const token = bookingData.authenticity_token ? '<ok>' : '<MISSING>';
+      log(`[DRY RUN] would POST ${JSON.stringify({ ...bookingData, authenticity_token: token })}`);
+      return true;
     }
-    return found;
+
+    let res, html;
+    try {
+      res = await this._submitFormWithRedirect(url, page.headers, bookingData);
+      html = await res.text();
+    } catch (cause) {
+      throw new BookingSubmissionError(
+        `Booking submission outcome is uncertain (${cause.message}). Check the site manually before restarting.`,
+        { cause }
+      );
+    }
+
+    log(`booking response: ${res.status} ${res.url}`);
+    try {
+      await writeFile('last-booking-response.html', html);
+      log('saved booking response to last-booking-response.html');
+    } catch (err) {
+      log(`could not save last-booking-response.html (${err.message}); continuing to booking verification`);
+    }
+    return true;
   }
 
-  // Private request methods
+  // Private request methods. Each one reports to onRequest, so a caller can count every request.
   async _anonymousRequest(url, headers = {}) {
+    this.onRequest?.();
     return fetch(url, {
       headers: {
         "User-Agent": "",
@@ -105,6 +191,7 @@ export class VisaHttpClient {
   }
 
   async _jsonRequest(url, headers = {}) {
+    this.onRequest?.();
     return fetch(url, {
       headers: {
         ...headers,
@@ -118,6 +205,7 @@ export class VisaHttpClient {
   }
 
   async _submitForm(url, headers = {}, formData = {}) {
+    this.onRequest?.();
     return fetch(url, {
       method: "POST",
       headers: {
@@ -129,6 +217,7 @@ export class VisaHttpClient {
   }
 
   async _submitFormWithRedirect(url, headers = {}, formData = {}) {
+    this.onRequest?.();
     return fetch(url, {
       method: "POST",
       redirect: "follow",
@@ -142,18 +231,62 @@ export class VisaHttpClient {
 
   // Private utility methods
   async _extractHeaders(res) {
+    return (await this._loadPage(res)).headers;
+  }
+
+  // Reads the body once and returns both the session headers and the parsed page
+  async _loadPage(res) {
     const cookies = this._extractRelevantCookies(res);
     const html = await res.text();
     const $ = cheerio.load(html);
     const csrfToken = $('meta[name="csrf-token"]').attr('content');
 
     return {
-      ...COMMON_HEADERS,
-      "Cookie": cookies,
-      "X-CSRF-Token": csrfToken,
-      "Referer": this.baseUri,
-      "Referrer-Policy": "strict-origin-when-cross-origin"
+      $,
+      headers: {
+        ...COMMON_HEADERS,
+        "Cookie": cookies,
+        "X-CSRF-Token": csrfToken,
+        "Referer": this.baseUri,
+        "Referrer-Policy": "strict-origin-when-cross-origin"
+      }
     };
+  }
+
+  _appointmentSlot($, selector) {
+    const elements = $(selector).toArray();
+    if (elements.length === 0) return null;
+
+    let result = null;
+    for (const element of elements) {
+      const card = $(element).clone();
+      card.find('br').replaceWith(' ');
+      const text = card.text().replace(/\s+/g, ' ').trim();
+      const matches = [...text.matchAll(/\b(\d{1,2}) ([A-Za-z]+), (\d{4}), ((?:[01]\d|2[0-3]):[0-5]\d)(?=$|[\s,])(?!\s*[ap]\.?m\.?\b)/gi)];
+      const match = matches[0];
+      const month = match ? MONTHS.indexOf(match[2].toLowerCase()) : -1;
+      if (matches.length !== 1 || month < 0) {
+        log(`unreadable appointment date/time in ${selector}`);
+        return null;
+      }
+
+      const date = `${match[3]}-${String(month + 1).padStart(2, '0')}-${match[1].padStart(2, '0')}`;
+      try {
+        parseDate(date, 'Appointment date');
+      } catch (err) {
+        if (!(err instanceof RangeError)) throw err;
+        log(err.message);
+        return null;
+      }
+
+      const slot = { date, time: match[4], text };
+      if (result && result.text !== slot.text) {
+        log(`conflicting appointment cards in ${selector}`);
+        return null;
+      }
+      result = slot;
+    }
+    return result;
   }
 
   _extractRelevantCookies(res) {

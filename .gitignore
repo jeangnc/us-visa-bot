@@ -1,3 +1,4 @@
 node_modules/*
 .env
+last-booking-response.html
 .request-budget.json
