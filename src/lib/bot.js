@@ -1,4 +1,4 @@
-import { VisaHttpClient } from './client.js';
+import { BookingSubmissionError, VisaHttpClient } from './client.js';
 import { WEEKDAYS } from './config.js';
 import { log, parseDate, parseMaxDate } from './utils.js';
 
@@ -191,13 +191,21 @@ export class Bot {
       }
 
       const attemptsBefore = this.dryRun ? null : await this.client.remainingAttempts(sessionHeaders, scheduleId);
-      const submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
+      let submitted, submissionError;
+      try {
+        submitted = await this.client.book(sessionHeaders, scheduleId, facilityId, date, time, asc, this.dryRun);
+      } catch (error) {
+        if (!(error instanceof BookingSubmissionError)) throw error;
+        submissionError = error;
+        log('Submitted response is ambiguous; reading actual appointments without resubmitting');
+      }
 
-      if (!submitted) {
+      if (!submitted && !submissionError) {
         return 'stop';
       }
 
       if (this.dryRun) {
+        if (submissionError) throw submissionError;
         log(`[DRY RUN] booked ${summary}`);
         return 'booked';
       }
@@ -217,6 +225,11 @@ export class Bot {
         (!asc || matchesSlot(appointment.asc, asc))) {
         log(`booked ${summary} (attempts left: ${attemptsAfter.remaining ?? attemptsAfter.kind})`);
         return 'booked';
+      }
+
+      if (submissionError) {
+        log(`booking NOT confirmed for ${summary} after an ambiguous submitted response. Check the site manually before restarting.`);
+        throw new BookingVerificationError('Booking outcome is uncertain; check the site before restarting', { cause: submissionError });
       }
 
       const sameLimit = attemptsBefore.kind === 'limited' &&

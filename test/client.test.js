@@ -221,7 +221,7 @@ function expectGroupPage(body, status = 200) {
     .reply(status, body, { 'Set-Cookie': '_yatri_session=group; Path=/' });
 }
 
-function bookingWithRealConfirmation(t, stableCounter = false) {
+function bookingWithRealConfirmation(t, stableCounter = false, ambiguousSubmission = false) {
   const bot = new Bot({
     countryCode: 'test', scheduleId: '123', facilityId: '456',
     ascFacilityId: '60', consulateWeekdays: [2], ascWeekdays: [2]
@@ -230,7 +230,11 @@ function bookingWithRealConfirmation(t, stableCounter = false) {
   t.mock.method(client, 'checkAvailableDate', async () => ['2026-10-27']);
   t.mock.method(client, 'checkAvailableTime', async () => '08:30');
   let submissions = 0;
-  const book = t.mock.method(client, 'book', async () => { submissions++; return true; });
+  const book = t.mock.method(client, 'book', async () => {
+    submissions++;
+    if (ambiguousSubmission) throw new BookingSubmissionError('Ambiguous submitted response');
+    return true;
+  });
   t.mock.method(client, 'remainingAttempts', async () => ({
     kind: 'limited', remaining: stableCounter || submissions === 0 ? 3 : 2
   }));
@@ -352,10 +356,10 @@ test('operations HTTP: redirect hops and failed attempts are each admitted exact
   assert.equal(attempts, 3);
 });
 
-for (const status of [302, 307]) {
+for (const status of [302, 303, 307, 308]) {
   test(`operations HTTP: nonbooking POST redirect ${status} preserves expected method/body semantics`, async () => {
     const scope = nock(origin).post('/submit', { value: 'sample' }).reply(status, '', { Location: '/end' });
-    if (status === 302) scope.get('/end').reply(200, 'ok');
+    if ([302, 303].includes(status)) scope.get('/end').reply(200, 'ok');
     else scope.post('/end', { value: 'sample' }).reply(200, 'ok');
     assert.equal((await client._submitForm(origin + '/submit', {}, { value: 'sample' })).status, 200);
   });
@@ -522,3 +526,44 @@ test('operations logout: the entire sequence has one sixty-second deadline', asy
   assert.equal(outcome.confirmed, false);
   assert.match(outcome.detail, /failed/);
 });
+
+test('review proof: ambiguous submitted response still verifies the actual selected pair once', async t => {
+  const { bot, book } = bookingWithRealConfirmation(t, false, true);
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  expectGroupPage(groupPage(selectedConsulate, selectedAsc));
+  assert.equal(await bot.bookAppointment(headers, '2026-11-10'), 'booked');
+  assert.equal(book.mock.callCount(), 1);
+});
+
+test('review proof: an ambiguous response with unchanged appointments stays fatal without resubmission', async t => {
+  const { bot, book } = bookingWithRealConfirmation(t, true, true);
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  expectGroupPage(groupPage(oldConsulate, oldAsc));
+  await assert.rejects(bot.bookAppointment(headers, '2026-11-10'), /Booking outcome is uncertain/);
+  assert.equal(book.mock.callCount(), 1);
+});
+
+test('review proof: a stop after POST starts does not abort its response read', async () => {
+  client.control = new RunControl({ directory: tmpdir() });
+  nock(origin).post('/submitted', {}).reply(() => {
+    client.control.requestStop();
+    return [200, 'response still readable'];
+  });
+  const response = await client._submitFormWithRedirect(origin + '/submitted', {}, {});
+  assert.equal(await response.text(), 'response still readable');
+});
+
+test('review proof: successful login emits a completion event without account or cookie data', async t => {
+  const events = t.mock.method(console, 'log', () => {});
+  nock(origin).get(`${prefix}/users/sign_in`)
+    .reply(200, '<meta name="csrf-token" content="fake">', cookieHeaders())
+    .post(`${prefix}/users/sign_in`).reply(200, 'account', cookieHeaders());
+  await client.login();
+  const completed = events.mock.calls.map(call => call.arguments.join(' ')).filter(text => text.includes('Login completed'));
+  assert.equal(completed.length, 1);
+  assert.doesNotMatch(completed[0], /ci@example|fake-password|_yatri_session|fake-session/);
+});
+
+function cookieHeaders() {
+  return { 'Set-Cookie': '_yatri_session=fake-session; Path=/' };
+}

@@ -206,7 +206,7 @@ To repair state, first confirm the old process has stopped. Restore a trustworth
 
 Ctrl+C / normal termination, reaching the target, an expired search window, or reaching the confirmed-booking limit stops new work. Polling, recovery, and allowance waits are interruptible. A stop before POST prevents submission; after POST, the bot finishes verification first, then attempts sign-out once and checks that the account page redirects to sign-in.
 
-Each website response/body read has a 60-second timeout. Logout plus its verification has a separate **60-second total deadline**. Failed or unreadable booking results remain fatal and never trigger another POST. A confirmed booking keeps its success message even if cleanup later reports `Logout NOT confirmed`; incomplete logout or accounting returns a nonzero exit status.
+Each website response/body read has a 60-second timeout. Logout plus its verification has a separate **60-second total deadline**. If the POST response fails or cannot be read, the bot still reads the actual required appointments without resubmitting. Only an exact consulate/ASC match confirms success; an unchanged, missing, or unreadable result after that ambiguity remains fatal. A confirmed booking keeps its success message even if cleanup later reports `Logout NOT confirmed`; incomplete logout or accounting returns a nonzero exit status.
 
 No fresh login is performed just to log out. Forced termination (for example Task Manager force-stop or SIGKILL) cannot guarantee cleanup and may leave a stale lock. Native signal delivery depends on the platform; the dashboard/background stop-file command is not part of this CLI change.
 

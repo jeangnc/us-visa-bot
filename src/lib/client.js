@@ -54,6 +54,7 @@ export class VisaHttpClient {
       ...anonymousHeaders,
       Cookie: this._extractRelevantCookies(response, this.lastCookie ?? anonymousHeaders.Cookie)
     };
+    log('Login completed; session cookie retained');
     return this.sessionHeaders;
   }
 

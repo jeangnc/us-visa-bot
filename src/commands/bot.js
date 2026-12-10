@@ -21,6 +21,7 @@ export async function botCommand(options) {
     if (maxDate) parseDate(maxDate, 'Max date');
     let currentBookedDate = options.current;
     let confirmedBookings = 0;
+    let sessionAttempt = 0;
     let sessionRetryDelay = 30;
     const bookingLimit = config.stopAfterBooking ? 1 : config.maxBookings;
     if (options.monthStepDown) {
@@ -46,6 +47,7 @@ export async function botCommand(options) {
     sessions: while (!control.stopping) {
       bot = new Bot(config, { ...options, budget, control });
       try {
+        log(`Session attempt ${++sessionAttempt}`);
         const sessionHeaders = await bot.initialize();
         if (bot.client.sessionHeaders) sessionClient = bot.client;
         while (!control.stopping) {

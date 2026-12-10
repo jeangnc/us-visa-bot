@@ -636,8 +636,8 @@ for (const failure of ['post', 'response']) {
       VisaHttpClient.prototype.remainingAttempts = async () => ({ kind: 'limited', remaining: 3 });
       VisaHttpClient.prototype.currentAppointment = async () => {
         if (posts === 0) return fixtureAppointment('Consular Appointment: 4 March, 2036, 07:30');
-        console.log('unexpected confirmation');
-        process.exit(0);
+        console.log('verification after ambiguous submission');
+        return null;
       };
       VisaHttpClient.prototype._anonymousRequest = async () => new Response(
         ${JSON.stringify(FORM)},
@@ -662,6 +662,7 @@ for (const failure of ['post', 'response']) {
     assert.equal((result.stdout.match(/^POST /gm) || []).length, 1, result.stdout + result.stderr);
     assert.equal((result.stdout.match(/^login$/gm) || []).length, 1, result.stdout + result.stderr);
     assert.match(result.stdout + result.stderr, /Check the site manually before restarting/);
+    assert.match(result.stdout, /verification after ambiguous submission/);
     assert.doesNotMatch(result.stdout, /unexpected confirmation/);
   });
 }
