@@ -484,7 +484,7 @@ function runCommand(script, cwd, env = {}) {
     import { Response } from ${JSON.stringify(import.meta.resolve('node-fetch'))};
     import nock from ${JSON.stringify(import.meta.resolve('nock'))};
     nock.disableNetConnect();
-    RequestBudget.open = async () => ({ failure: null, admit: async () => {} });
+    RequestBudget.open = async () => ({ failure: null, cap: 1500, used: () => 0, admit: async () => {} });
     RunControl.open = async () => new RunControl({ directory: process.cwd() });
     const fixtureSlot = ${fixtureSlot.toString()};
     const fixtureAppointment = ${fixtureAppointment.toString()};
@@ -1417,7 +1417,7 @@ test('candidate review: unknown booking outcomes are surfaced rather than treate
   assert.equal(attempt.mock.callCount(), 1);
 });
 
-for (const [refreshDelay, expected] of [['100-200', 125000], ['5-20', 60000]]) {
+for (const [refreshDelay, expected] of [['100-200', 125000], ['30', 30000]]) {
   test(`pacing review: REFRESH_DELAY ${refreshDelay} waits ${expected / 1000}s between checks`, () => {
     const result = runCommand(`
       const delays = [];

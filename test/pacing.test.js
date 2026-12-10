@@ -230,9 +230,10 @@ test('pacing review: a failed save stops later checks, keeps the last good file 
 });
 
 test('pacing review: a second budget on the same file is refused, so two bots cannot spend one allowance', async t => {
+  let control;
+  t.after(() => control?.close());
   const file = await budgetFile(t);
-  const control = await RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` });
-  t.after(() => control.close());
+  control = await RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` });
   assert.equal(Number(readFileSync(`${file}.lock`, 'utf8')), process.pid, 'older main processes recognize the live owner');
   const first = await RequestBudget.open(500, { file });
   await assert.rejects(RunControl.open({ directory: join(file, '..'), legacyFile: `${file}.lock` }), /Another bot/);

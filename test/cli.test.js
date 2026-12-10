@@ -37,7 +37,7 @@ function runNode(args, env = {}) {
 }
 
 for (const [name, value] of [
-  ['REFRESH_DELAY', '29'], ['REFRESH_DELAY', '90-60'], ['REFRESH_DELAY', 'Infinity'],
+  ['REFRESH_DELAY', '29'], ['REFRESH_DELAY', '5-20'], ['REFRESH_DELAY', '90-60'], ['REFRESH_DELAY', 'Infinity'],
   ['REFRESH_DELAY', '9999999999999'], ['STOP_AFTER_BOOKING', 'treu'],
   ['MAX_BOOKINGS', '0'], ['MAX_BOOKINGS', '1.5'], ['DAILY_REQUEST_CAP', '-1']
 ]) {
