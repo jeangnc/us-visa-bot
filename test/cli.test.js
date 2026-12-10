@@ -15,7 +15,8 @@ const emptyConfig = {
   MAX_DATE: '',
   CONSULATE_WEEKDAYS: '',
   ASC_WEEKDAYS: '',
-  REFRESH_DELAY: ''
+  REFRESH_DELAY: '',
+  DAILY_REQUEST_CAP: ''
 };
 
 function runNode(args, env = {}) {
@@ -54,8 +55,15 @@ test('CLI stops before starting the bot when required configuration is missing',
   assert.doesNotMatch(result.stdout, /Logging in/);
 });
 
-for (const refreshDelay of ['', '10']) {
-  test(`configuration loads explicit values with ${refreshDelay ? 'a custom' : 'the default'} refresh delay`, () => {
+const refreshDelays = {
+  '': { min: 60, max: 60, raised: false },
+  '240': { min: 240, max: 240, raised: false },
+  '120-200': { min: 120, max: 200, raised: false },
+  '10': { min: 60, max: 60, raised: true }
+};
+
+for (const [refreshDelay, expected] of Object.entries(refreshDelays)) {
+  test(`configuration loads explicit values with ${refreshDelay ? `refresh delay ${refreshDelay}` : 'the default refresh delay'}`, () => {
     const result = runNode([
       '--input-type=module',
       '--eval',
@@ -79,12 +87,14 @@ for (const refreshDelay of ['', '10']) {
       password: 'fake-password',
       scheduleId: '123',
       facilityId: '456',
+      facilityIds: ['456'],
       ascFacilityId: '789',
       countryCode: 'test',
       maxDate: '2030-06-30',
       consulateWeekdays: [1, 3],
       ascWeekdays: [5],
-      refreshDelay: refreshDelay ? 10 : 3
+      refreshDelay: expected,
+      dailyRequestCap: 1500
     });
   });
 }

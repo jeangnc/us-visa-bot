@@ -145,12 +145,12 @@ test('owner feedback: three rapid empty responses do not pause before five minut
     botCommand({ current: '2036-03-04' }).catch(error => { console.error(error); process.exit(1); });
     const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
     await settle();
-    for (let i = 0; i < 3; i++) { mock.timers.tick(3000); await settle(); }
+    for (let i = 0; i < 3; i++) { mock.timers.tick(60000); await settle(); }
     assert.equal(checks, 4, 'Monitoring must continue after three rapid empty responses');
     assert.equal(logins, 1);
     console.log('rapid empties do not pause');
     process.exit(0);
-  `);
+  `, undefined, { REFRESH_DELAY: '60' });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /rapid empties do not pause/);
 });
@@ -257,12 +257,12 @@ test('owner feedback: a successful availability read resets exponential failure 
       return ['2037-01-01'];
     };
     globalThis.setTimeout = (callback, delay) => {
-      if (delay !== 3000) delays.push(delay);
+      if (delay !== 90000) delays.push(delay);
       mock.timers.tick(delay);
       queueMicrotask(callback);
     };
     await botCommand({ current: '2036-03-04' });
-  `);
+  `, undefined, { REFRESH_DELAY: '90' });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [30000, 60000, 30000, 60000]);
 });
@@ -1407,3 +1407,28 @@ test('candidate review: unknown booking outcomes are surfaced rather than treate
   await assert.rejects(bot.bookEarliest({}, ['2026-11-10', '2026-11-11']), /Unknown booking outcome/);
   assert.equal(attempt.mock.callCount(), 1);
 });
+
+for (const [refreshDelay, expected] of [['100-200', 125000], ['5-20', 60000]]) {
+  test(`pacing review: REFRESH_DELAY ${refreshDelay} waits ${expected / 1000}s between checks`, () => {
+    const result = runCommand(`
+      const delays = [];
+      let reads = 0;
+      Math.random = () => 0.25;
+      VisaHttpClient.prototype.login = async () => ({});
+      VisaHttpClient.prototype.checkAvailableDate = async () => {
+        if (++reads === 3) {
+          console.log(JSON.stringify(delays));
+          process.exit(0);
+        }
+        return ['2037-01-01'];
+      };
+      globalThis.setTimeout = (callback, delay) => {
+        delays.push(delay);
+        queueMicrotask(callback);
+      };
+      await botCommand({ current: '2036-03-04' });
+    `, undefined, { REFRESH_DELAY: refreshDelay });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [expected, expected]);
+  });
+}

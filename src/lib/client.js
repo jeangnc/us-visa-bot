@@ -176,9 +176,16 @@ export class VisaHttpClient {
     return true;
   }
 
-  // Private request methods
+  // Private request methods. Each passes _countRequest as the agent: node-fetch resolves a function
+  // agent once per request it sends, redirect hops and failed attempts included, so onRequest sees
+  // every HTTP request without the requests themselves changing (it returns no agent: the default one).
+  _countRequest = () => {
+    this.onRequest?.();
+  };
+
   async _anonymousRequest(url, headers = {}) {
     return fetch(url, {
+      agent: this._countRequest,
       headers: {
         "User-Agent": "",
         "Accept": "*/*",
@@ -191,6 +198,7 @@ export class VisaHttpClient {
 
   async _jsonRequest(url, headers = {}) {
     return fetch(url, {
+      agent: this._countRequest,
       headers: {
         ...headers,
         "Accept": "application/json",
@@ -204,6 +212,7 @@ export class VisaHttpClient {
 
   async _submitForm(url, headers = {}, formData = {}) {
     return fetch(url, {
+      agent: this._countRequest,
       method: "POST",
       headers: {
         ...headers,
@@ -215,6 +224,7 @@ export class VisaHttpClient {
 
   async _submitFormWithRedirect(url, headers = {}, formData = {}) {
     return fetch(url, {
+      agent: this._countRequest,
       method: "POST",
       redirect: "follow",
       headers: {

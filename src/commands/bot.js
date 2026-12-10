@@ -1,6 +1,7 @@
 import { Bot, nextMaxDate } from '../lib/bot.js';
 import { BookingSubmissionError } from '../lib/client.js';
-import { getConfig, WEEKDAYS } from '../lib/config.js';
+import { BudgetError } from '../lib/budget.js';
+import { getConfig, WEEKDAYS, MIN_REFRESH_DELAY } from '../lib/config.js';
 import { log, sleep, isSocketHangupError, parseDate } from '../lib/utils.js';
 
 const COOLDOWN = 3600; // 1 hour in seconds
@@ -61,6 +62,10 @@ export async function botCommand(options) {
       log(`Minimum date: ${minDate}`);
     }
 
+    if (config.refreshDelay.raised) {
+      log(`REFRESH_DELAY below the ${MIN_REFRESH_DELAY}s floor; waiting ${config.refreshDelay.min}-${config.refreshDelay.max}s between checks`);
+    }
+
     try {
       const sessionHeaders = await bot.initialize();
 
@@ -115,11 +120,15 @@ export async function botCommand(options) {
           }
         }
 
-        await sleep(config.refreshDelay);
+        // A random wait in the REFRESH_DELAY range, so checks don't land on a fixed beat
+        const { min, max } = config.refreshDelay;
+        const delay = min + Math.random() * (max - min);
+        log(`sleeping ${delay.toFixed(1)}s`);
+        await sleep(delay);
       }
     } catch (err) {
       options = { ...options, unavailableDates: [...bot.unavailableDates] };
-      if (err instanceof BookingSubmissionError) {
+      if (err instanceof BookingSubmissionError || err instanceof BudgetError) {
         log(err.message);
         process.exit(1);
       }
