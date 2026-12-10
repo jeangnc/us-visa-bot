@@ -414,3 +414,28 @@ for (const [name, env, message] of [
     assert.equal(result.stdout, '');
   });
 }
+
+test('pacing review: an invalid setting is echoed on one line with control characters escaped', () => {
+  const result = runConfig({ FACILITY_ID: '89\n[2035-01-01T00:00:00.000Z] booked 2035-01-02 08:00\u001b[2K\u009b' });
+  assert.equal(result.status, 1);
+  const lines = result.stderr.split('\n').filter(line => /FACILITY_ID|2035/.test(line));
+  assert.equal(lines.length, 1, 'the forged log line stays inside the error message');
+  assert.match(lines[0], /^FACILITY_ID must be .*got "89\\n\[2035.*\\u001b\[2K\\u009b"$/);
+  for (const raw of ['\u001b', '\u009b', '\r']) assert.ok(!result.stderr.includes(raw), 'no raw control character reaches the terminal');
+});
+
+test('pacing review: the live table replays only the end of a large log', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'visa-watch-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const log = join(dir, 'bot.log');
+  const round = date => `[2035-01-01T00:00:00.000Z] earliest per city: Calgary(89)=${date}×1\n`;
+  const filler = '[2035-01-01T00:00:00.000Z] sleeping 60.0s' + ' '.repeat(80) + '\n';
+  writeFileSync(log, round('2035-01-01') + filler.repeat(8000) + round('2035-09-09'));
+  const result = spawnSync(process.execPath, [new URL('../scripts/watch.js', import.meta.url).pathname, log], {
+    encoding: 'utf8',
+    timeout: 3000,
+    env: { ...process.env, FACILITY_ID: '89', COUNTRY_CODE: 'ca' }
+  });
+  assert.match(result.stdout, /2035-09-09/, 'the latest round is shown');
+  assert.doesNotMatch(result.stdout, /2035-01-01 ×/, 'a round from the start of the log is not replayed');
+});

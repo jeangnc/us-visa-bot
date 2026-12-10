@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Live table of the bot's checks in the terminal: one row per round, one
 // column per city.   npm run watch   (Ctrl-C to quit; the bot keeps running)
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'fs';
+import { closeSync, existsSync, openSync, readSync, statSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -110,12 +110,20 @@ function processLine(line) {
 
 if (!existsSync(LOG)) console.log(`${C.D}Waiting for ${LOG} — start the bot first.${C.R}`);
 console.log(headerRow() + '\n' + divider());
-// Replay recent history, then follow new lines as the bot writes them
+// Replay recent history, then follow new lines as the bot writes them.
+// Only the end of the log is read, so a long-running bot's large log starts the table just as fast.
+const REPLAY_LINES = 400, REPLAY_BYTES = 512 * 1024;
 let pos = 0, partial = '';
 if (existsSync(LOG)) {
-  const text = readFileSync(LOG, 'utf8');
-  pos = Buffer.byteLength(text);
-  text.trimEnd().split('\n').slice(-400).forEach(l => processLine(l.replace(/\r$/, '')));
+  const size = statSync(LOG).size;
+  const start = Math.max(0, size - REPLAY_BYTES);
+  const buf = Buffer.alloc(size - start);
+  const fd = openSync(LOG, 'r');
+  try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
+  pos = size;
+  let text = buf.toString('utf8');
+  if (start > 0) text = text.slice(text.indexOf('\n') + 1); // drop the line cut in half
+  text.trimEnd().split('\n').slice(-REPLAY_LINES).forEach(l => processLine(l.replace(/\r$/, '')));
 }
 flush();
 

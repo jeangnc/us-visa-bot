@@ -4,12 +4,16 @@ dotenv.config();
 
 export const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
+// An invalid setting quoted with line breaks and control characters escaped, so it can't forge log lines
+export const shown = value => JSON.stringify(String(value))
+  .replace(/[\u007f-\u009f\u2028\u2029]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
 export function parseWeekdays(value, name) {
   if (!value || value.trim().toLowerCase() === 'all') return null;
 
   const days = value.split(',').map(d => d.trim().toLowerCase());
   if (days.some(d => !WEEKDAYS.includes(d))) {
-    console.error(`${name} must be "all" or a comma-separated list of ${WEEKDAYS.join(', ')}; got "${value}"`);
+    console.error(`${name} must be "all" or a comma-separated list of ${WEEKDAYS.join(', ')}; got ${shown(value)}`);
     process.exit(1);
   }
   return days.map(d => WEEKDAYS.indexOf(d));
@@ -19,7 +23,7 @@ export function parseWeekdays(value, name) {
 function parseFacilityIds(value) {
   const ids = String(value || '').split(',').map(id => id.trim()).filter(Boolean);
   if (ids.some(id => !/^\d+$/.test(id))) {
-    console.error(`FACILITY_ID must be one or more numeric IDs separated by commas; got "${value}"`);
+    console.error(`FACILITY_ID must be one or more numeric IDs separated by commas; got ${shown(value)}`);
     process.exit(1);
   }
   return [...new Set(ids)];
@@ -31,7 +35,7 @@ export function parseRefreshDelay(value) {
   const parts = String(value).split('-').map(part => part.trim());
   const [min, max = min] = parts.map(Number);
   if (parts.length > 2 || parts.some(part => part === '') || !Number.isFinite(min) || !Number.isFinite(max) || min < 0 || max < min) {
-    console.error(`REFRESH_DELAY must be seconds (e.g. 240) or a range (e.g. 180-300); got "${value}"`);
+    console.error(`REFRESH_DELAY must be seconds (e.g. 240) or a range (e.g. 60-120); got ${shown(value)}`);
     process.exit(1);
   }
   return { min: Math.max(min, MIN_REFRESH_DELAY), max: Math.max(max, MIN_REFRESH_DELAY), raised: min < MIN_REFRESH_DELAY };
@@ -40,7 +44,7 @@ export function parseRefreshDelay(value) {
 function parseRequestCap(value) {
   const cap = Number(value);
   if (!Number.isInteger(cap) || cap < 1) {
-    console.error(`DAILY_REQUEST_CAP must be a whole number of requests above 0; got "${value}"`);
+    console.error(`DAILY_REQUEST_CAP must be a whole number of requests above 0; got ${shown(value)}`);
     process.exit(1);
   }
   return cap;

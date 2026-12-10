@@ -237,7 +237,7 @@ node src/index.js -c 2027-03-01 -m 2026-11-20 >> bot.log 2>&1   # terminal 1: th
 npm run watch                                                     # terminal 2: Ctrl-C quits the table, not the bot
 ```
 
-```
+```text
   TIME   │     CALGARY      │      OTTAWA      │     TORONTO      │ TOTAL │   NEXT
  14:31:07│ 2027-05-20 ×105  │      — none      │ 2027-06-25 ×33↑  │  138  │ 14:35:12
  14:35:24│ 2027-05-18 ×98↑  │      — none      │ 2027-06-25 ×31   │  129  │ 14:39:40
