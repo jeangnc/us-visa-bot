@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import fs, { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import nock from 'nock';
 import { Bot } from '../src/lib/bot.js';
 import { BudgetError, RequestBudget } from '../src/lib/budget.js';
@@ -431,7 +432,7 @@ test('pacing review: the live table replays only the end of a large log', async 
   const round = date => `[2035-01-01T00:00:00.000Z] earliest per city: Calgary(89)=${date}×1\n`;
   const filler = '[2035-01-01T00:00:00.000Z] sleeping 60.0s' + ' '.repeat(80) + '\n';
   writeFileSync(log, round('2035-01-01') + filler.repeat(8000) + round('2035-09-09'));
-  const result = spawnSync(process.execPath, [new URL('../scripts/watch.js', import.meta.url).pathname, log], {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/watch.js', import.meta.url)), log], {
     encoding: 'utf8',
     timeout: 3000,
     env: { ...process.env, FACILITY_ID: '89', COUNTRY_CODE: 'ca' }
