@@ -17,7 +17,7 @@ An automated bot that monitors and reschedules US visa interview appointments to
 
 ## How It Works
 
-The bot logs into your account on https://ais.usvisa-info.com/ and checks for available appointment dates every few seconds. When it finds a date earlier than your current booking (and within your specified constraints), it automatically reschedules your appointment.
+The bot logs into your account on https://ais.usvisa-info.com/ and checks available dates once per minute by default. It automatically tracks a rolling request allowance and pauses when it is used up. When it finds a date earlier than your current booking (and within your specified constraints), it reschedules your appointment.
 
 ## Prerequisites
 
@@ -52,7 +52,8 @@ ASC_FACILITY_ID=your_asc_facility_id   # only in countries with an ASC appointme
 MAX_DATE=2026-11-30                    # optional
 CONSULATE_WEEKDAYS=mon,wed             # optional, defaults to all
 ASC_WEEKDAYS=all                       # optional, defaults to all
-REFRESH_DELAY=3
+# No pacing settings are required: defaults are 60 seconds and 1,500 requests / 24 hours.
+# STOP_AFTER_BOOKING=true               # optional: stop after one confirmed booking
 ```
 
 See [.env.example](.env.example) for a commented template.
@@ -70,7 +71,10 @@ See [.env.example](.env.example) for a commented template.
 | `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
 | `CONSULATE_WEEKDAYS` | Allowed interview weekdays | Optional: comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all` (default). Example: `mon,wed` |
 | `ASC_WEEKDAYS` | Allowed ASC weekdays | Optional, same format as `CONSULATE_WEEKDAYS`; independent of the interview restriction. A restricted list requires `ASC_FACILITY_ID` |
-| `REFRESH_DELAY` | Seconds between checks | Optional, defaults to 3 seconds. Short delays get the account soft-banned sooner, see [Rate Limiting](#rate-limiting-soft-ban) |
+| `REFRESH_DELAY` | Seconds between checks | Optional, defaults to `60`. A whole number at least `30`, or a range such as `60-90` |
+| `DAILY_REQUEST_CAP` | Rolling 24-hour request allowance | Optional positive whole number, defaults to `1500`; tracked automatically and preserved across restarts |
+| `STOP_AFTER_BOOKING` | Stop after one confirmed booking | Optional, defaults to `false`; accepts `true/false`, `yes/no`, or `1/0` |
+| `MAX_BOOKINGS` | Confirmed bookings allowed during this run | Optional positive whole number; no count limit by default. `STOP_AFTER_BOOKING=true` takes precedence |
 
 ### Finding Your Facility IDs
 
@@ -138,6 +142,8 @@ Current (`-c`), minimum (`-m`), and maximum dates must be real `YYYY-MM-DD` cale
 
 Enable **`--month-step-down`** separately to require at least one calendar month of improvement before the first booking and after every confirmed booking. It keeps the same day in the previous month, clamped to that month's last day: March 1 becomes February 1, March 31 becomes February 28 (29 in a leap year), and November 20 becomes October 20. When combined with `--max`, the earlier ceiling wins. The effective ceiling survives retry/re-login restarts.
 
+Set `STOP_AFTER_BOOKING=true` to stop after the first real confirmed booking, or `MAX_BOOKINGS=2` to stop after two. The count survives automatic recovery/re-login but resets when you manually start a new process. Dry runs, rejected submissions, and uncertain outcomes do not count as confirmed bookings. These options do not replace the site's remaining-attempt limit or relax any date/weekday/confirmation rule.
+
 Before any real POST, the bot must be able to read the existing appointment so it can compare the outcome. After submission:
 - The actual consulate date and time must match the selected slot. When ASC is configured, its date and time must also match; a date-only or consulate-only match cannot confirm a paired booking.
 - If the appointment is exactly unchanged and the remaining-attempt count is unchanged, monitoring continues, but another booking POST waits **at least five minutes**. The same applies when both reads identify the recognized no-counter scheduling form. The POST backoff survives retry/re-login restarts; availability polling continues.
@@ -180,11 +186,35 @@ The site has no published rate limit, but too many requests or logins in a short
 
 Sources (community reports, not official): [gist comments on ban length and intervals](https://gist.github.com/Svision/04202d93fb32d14f00ac746879820722), [uxDaniel/visa_rescheduler#76](https://github.com/uxDaniel/visa_rescheduler/issues/76), [zangjiucheng/us_visa_scheduler](https://github.com/zangjiucheng/us_visa_scheduler).
 
+### Automatic request controls
+
+No manual pacing configuration is required. The defaults are one monitoring cycle every **60 seconds** and **1,500 HTTP attempts per rolling 24 hours**. These are local operating policies, not official website limits or a guarantee against blocking. Existing intervals below 30 seconds now fail clearly before login; update old `REFRESH_DELAY=3` settings.
+
+An optional range such as `REFRESH_DELAY=60-90` chooses a new whole-second gap each monitoring cycle. It does not insert random delays between booking and confirmation steps.
+
+The allowance counts actual HTTP attempts, including login, redirects, failures, booking, and verification. When it is exhausted before submission, the bot prints when monitoring can resume and re-establishes the session before preparing new work. It does not replay a prepared booking form after a long allowance wait.
+
+Once a booking POST has started, its result and required consulate/ASC confirmation are completed without an allowance pause. Logout also remains permitted. These safety requests are counted and can exceed the nominal allowance; the bot logs the overrun and does not start new monitoring/booking work until allowance is available. A booking redirect that would repeat its POST is treated as an uncertain outcome, not resubmitted.
+
+Request timestamps are saved in `.request-budget.json` in the checkout, without email, credentials, cookies, or appointment details. The allowance survives manual and automatic restarts. It is not shared across other checkouts or machines, and it is not an account-wide or IP-wide quota.
+
+Only one bot process may own `.bot-run.lock` in a checkout. A second process exits before login. Corrupt/unwritable accounting is never silently reset. If accounting fails after submission, verification still completes, the run exits nonzero, and the lock is retained to block an unsafe restart.
+
+To repair state, first confirm the old process has stopped. Restore a trustworthy ledger backup where available. If recorded usage cannot be recovered, leave the bot stopped for a full 24 hours after its last possible request before replacing the ledger; only then remove the stale lock. Do not delete an active lock or reset the ledger to bypass the allowance.
+
+### Graceful stopping
+
+Ctrl+C / normal termination, reaching the target, an expired search window, or reaching the confirmed-booking limit stops new work. Polling, recovery, and allowance waits are interruptible. A stop before POST prevents submission; after POST, the bot finishes verification first, then attempts sign-out once and checks that the account page redirects to sign-in.
+
+Each website response/body read has a 60-second timeout. Logout plus its verification has a separate **60-second total deadline**. Failed or unreadable booking results remain fatal and never trigger another POST. A confirmed booking keeps its success message even if cleanup later reports `Logout NOT confirmed`; incomplete logout or accounting returns a nonzero exit status.
+
+No fresh login is performed just to log out. Forced termination (for example Task Manager force-stop or SIGKILL) cannot guarantee cleanup and may leave a stale lock. Native signal delivery depends on the platform; the dashboard/background stop-file command is not part of this CLI change.
+
 ## How It Behaves
 
 The bot will:
 1. **Log in** to your account using provided credentials
-2. **Check** for available dates every few seconds
+2. **Check** for available dates at the configured interval, subject to the rolling request allowance
 3. **Compare** found dates against your constraints:
    - Must be earlier than current date (`-c`)
    - Must be after minimum date (`-m`) if specified
@@ -193,7 +223,7 @@ The bot will:
    - Will exit successfully if target date (`-t`) is reached
 4. **Find a bookable slot**, trying up to three interview dates per check, earliest first. When an interview has no time or no ASC slot is available for a configured ASC facility, try the next date. ASC lookups remain scoped to the selected interview slot and its allowed weekdays. Stop after any booking submission or safety refusal; a check must never submit twice.
 5. **Book** the appointment the same way the site does: confirm the scheduling limit warning, select every applicant of a group schedule, then submit
-6. **Continue** monitoring until target is reached or manually stopped
+6. **Continue** monitoring until the target/confirmed-booking limit is reached or the run is stopped, then verify logout where a session is known
 
 ### Interview-date fallback
 
@@ -239,6 +269,8 @@ npm test
 ```
 
 The tests run offline against stubbed clients and HTTP fixtures, with unmocked requests blocked. Date/time boundary tests use controlled clocks and timezones; no real appointments or credentials are needed.
+
+Operational tests cover confirmed limits, simulation exclusion, exact request accounting and redirect semantics, rolling-window persistence, corrupt/write-failed state, single-run ownership, interruptible waits, post-submission safety completion, logout confirmation/timeouts, and separate booking/cleanup exit results.
 
 Fallback regressions cover multiple candidates, safety-stop outcomes, one POST per scan, the three-distinct-date budget, exact cache expiry, re-login preservation, and command-state updates after booking the second date.
 
