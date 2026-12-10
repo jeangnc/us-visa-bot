@@ -1,6 +1,3 @@
-import fs from 'fs';
-import { fileURLToPath } from 'url';
-
 export function sleep(seconds) {
   return new Promise((resolve) => {
     setTimeout(resolve, seconds * 1000);
@@ -11,6 +8,20 @@ export function log(message) {
   console.log(`[${new Date().toISOString()}]`, message);
 }
 
+export function parseDate(date, label = 'Date') {
+  const timestamp = Date.parse(date + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+      !Number.isFinite(timestamp) ||
+      new Date(timestamp).toISOString().slice(0, 10) !== date) {
+    throw new RangeError(`${label} must be a valid YYYY-MM-DD date, got "${date}"`);
+  }
+  return timestamp;
+}
+
+export function parseMaxDate(date) {
+  return parseDate(date, 'Max date');
+}
+
 export function isSocketHangupError(err) {
   return err.code === 'ECONNRESET' || 
          err.code === 'ENOTFOUND' || 
@@ -18,17 +29,4 @@ export function isSocketHangupError(err) {
          err.message.includes('socket hang up') ||
          err.message.includes('network') ||
          err.message.includes('connection');
-}
-
-// A graceful-stop request. Windows has no catchable kill signal, so the
-// dashboard and stop script ask the bot to stop by creating this file.
-export const STOP_FILE = fileURLToPath(new URL('../../.stop-request', import.meta.url));
-
-export function onStopRequest(handler) {
-  fs.rmSync(STOP_FILE, { force: true }); // left over from an earlier run
-  setInterval(() => {
-    if (!fs.existsSync(STOP_FILE)) return;
-    fs.rmSync(STOP_FILE, { force: true });
-    handler();
-  }, 1000).unref();
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Live table of the bot's checks in the terminal: one row per round, one
 // column per city.   npm run watch   (Ctrl-C to quit; the bot keeps running)
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'fs';
+import { closeSync, existsSync, openSync, readSync, statSync } from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -25,7 +25,8 @@ const C = {
   fgNone: '\x1b[38;5;240m', fgUp: '\x1b[1;38;5;46m', fgDown: '\x1b[38;5;203m', fgText: '\x1b[1;97m',
 };
 const SEP = ` ${C.D}│${C.R}`;
-const visible = s => s.replace(/\x1b\[[0-9;]*m/g, '').length;
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'); // colour codes take no width
+const visible = s => s.replace(ANSI, '').length;
 const center = (s, w) => { const n = Math.max(0, w - visible(s)); return ' '.repeat(n >> 1) + s + ' '.repeat(n - (n >> 1)); };
 const paint = (bg, fg, text) => bg + fg + text + C.R;
 const clock = iso => new Date(iso).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -95,26 +96,34 @@ function processLine(line) {
   }
   if ((m = msg.match(/^sleeping ([\d.]+)s/))) return flush(clock(Date.parse(iso) + m[1] * 1000));
 
-  if ((m = msg.match(/^booked time at (\S+) (\S+) (.+?)\((\d+)\)/))) {
+  if ((m = msg.match(/^booked (\d{4}-\d{2}-\d{2}) (\S+)(?: in (.+?))?(?: \+ ASC| \(attempts)/))) {
     flush();
-    return console.log(box(['★  ★  ★   APPOINTMENT  BOOKED   ★  ★  ★', '', `${m[1]}  at  ${m[2]}`, `${m[3]}  (facility ${m[4]})`, '', 'VERIFY  ON  USVISA-INFO.COM']));
+    return console.log(box(['★  ★  ★   APPOINTMENT  BOOKED   ★  ★  ★', '', `${m[1]}  at  ${m[2]}`, ...(m[3] ? [m[3]] : []), '', 'VERIFY  ON  USVISA-INFO.COM']));
   }
-  if ((m = msg.match(/^MATCH: (\S+) at (.+)$/))) { flush(); return console.log(banner(C.bgGood, `★ Found ${m[1]} at ${m[2]} — booking now`)); }
+  if ((m = msg.match(/^booking (\d{4}-\d{2}-\d{2} .+)$/))) { flush(); return console.log(banner(C.bgGood, `★ Booking ${m[1]}`)); }
 
   const show = (bg, text) => { flush(); console.log(banner(bg, text)); };
-  if (/^(Blocked\/hangup|hangup on|Session\/authentication error|booking NOT confirmed|booking FAILED|couldn't read the account page)|failures in a row|sign-out NOT confirmed|sign-out failed/.test(msg)) return show(C.bgBad, '⚠ ' + msg);
-  if (/^(SOFT BAN pattern|EARLIER THAN APPOINTMENT|daily budget used|REFRESH_DELAY below)/.test(msg)) return show(C.bgWarn, '! ' + msg);
-  if (/^(booking confirmed|Logging in|Initializing with|Minimum date|Target date|settings updated|city has dates again|stop requested|sign-out confirmed|bot stopped)/.test(msg)) return show(C.bgInfo, `· ${clock(iso)}  ${msg}`);
+  if (/^(Socket hangup error|Session\/authentication error|booking NOT confirmed|Cannot read the existing appointment|could not verify booking)|possible rate limiting/.test(msg)) return show(C.bgBad, '⚠ ' + msg);
+  if (/^(daily budget used|REFRESH_DELAY below)|was not applied/.test(msg)) return show(C.bgWarn, '! ' + msg);
+  if (/^(Logging in|Initializing with|Minimum date|Max date|Target date|Weekdays)/.test(msg)) return show(C.bgInfo, `· ${clock(iso)}  ${msg}`);
 }
 
 if (!existsSync(LOG)) console.log(`${C.D}Waiting for ${LOG} — start the bot first.${C.R}`);
 console.log(headerRow() + '\n' + divider());
-// Replay recent history, then follow new lines as the bot writes them
+// Replay recent history, then follow new lines as the bot writes them.
+// Only the end of the log is read, so a long-running bot's large log starts the table just as fast.
+const REPLAY_LINES = 400, REPLAY_BYTES = 512 * 1024;
 let pos = 0, partial = '';
 if (existsSync(LOG)) {
-  const text = readFileSync(LOG, 'utf8');
-  pos = Buffer.byteLength(text);
-  text.trimEnd().split('\n').slice(-400).forEach(l => processLine(l.replace(/\r$/, '')));
+  const size = statSync(LOG).size;
+  const start = Math.max(0, size - REPLAY_BYTES);
+  const buf = Buffer.alloc(size - start);
+  const fd = openSync(LOG, 'r');
+  try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
+  pos = size;
+  let text = buf.toString('utf8');
+  if (start > 0) text = text.slice(text.indexOf('\n') + 1); // drop the line cut in half
+  text.trimEnd().split('\n').slice(-REPLAY_LINES).forEach(l => processLine(l.replace(/\r$/, '')));
 }
 flush();
 
