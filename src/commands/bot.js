@@ -1,5 +1,6 @@
 import { Bot, nextMaxDate } from '../lib/bot.js';
 import { BookingSubmissionError } from '../lib/client.js';
+import { BudgetError } from '../lib/budget.js';
 import { getConfig, WEEKDAYS, MIN_REFRESH_DELAY } from '../lib/config.js';
 import { log, sleep, isSocketHangupError, parseDate } from '../lib/utils.js';
 
@@ -127,7 +128,7 @@ export async function botCommand(options) {
       }
     } catch (err) {
       options = { ...options, unavailableDates: [...bot.unavailableDates] };
-      if (err instanceof BookingSubmissionError) {
+      if (err instanceof BookingSubmissionError || err instanceof BudgetError) {
         log(err.message);
         process.exit(1);
       }

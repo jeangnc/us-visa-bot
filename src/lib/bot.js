@@ -16,6 +16,8 @@ const MAX_CANDIDATES = 3;
 const UNAVAILABLE_RETRY_MS = 5 * 60 * 1000;
 const FACILITY_GAP_MIN = 5;  // seconds between consulates in one round, so requests aren't back to back
 const FACILITY_GAP_MAX = 12;
+// Unavailable dates are paused per consulate: a date without times at one can still have times at another
+const pauseKey = (facilityId, date) => `${facilityId} ${date}`;
 
 // A new random order of consulates every round, so the requests don't follow one pattern
 function shuffled(list) {
@@ -54,7 +56,7 @@ export class Bot {
     this.facilityIds = this.config.facilityIds || [this.config.facilityId];
     this.dateFacilities = new Map(); // date -> consulate it was offered at, from the latest round
     // Counts every request the client sends, booking included, in a rolling 24 hours
-    this.budget = options.budget ?? (this.config.dailyRequestCap ? new RequestBudget(this.config.dailyRequestCap) : null);
+    this.budget = options.budget ?? (this.config.dailyRequestCap ? RequestBudget.shared(this.config.dailyRequestCap) : null);
     if (this.budget) this.client.onRequest = () => this.budget.record();
   }
 
@@ -130,15 +132,18 @@ export class Bot {
           continue;
         }
 
-        if (!this.dateFacilities.has(date)) {
+        // A date offered at two consulates is booked at the first one where it isn't paused
+        const offeredAt = this.dateFacilities.get(date);
+        if (offeredAt === undefined) {
           this.dateFacilities.set(date, facilityId);
           goodDates.push(date);
+        } else if (this._isPaused(offeredAt, date) && !this._isPaused(facilityId, date)) {
+          this.dateFacilities.set(date, facilityId);
         }
       }
 
-      // Dates paused as unavailable don't count, or a stale date could keep the round from the other consulates
-      const usable = goodDates.some(d => !(this.unavailableDates.get(d) > Date.now()));
-      if (usable && i < facilities.length - 1) {
+      // Paused dates don't end the round, or a stale date could keep it from the other consulates
+      if (goodDates.some(d => !this._isPaused(this._facilityFor(d), d)) && i < facilities.length - 1) {
         log(`${at}has dates in range, the other consulates wait for the next round`);
         break;
       }
@@ -175,16 +180,28 @@ export class Bot {
     return same ? planned : shuffled(ids);
   }
 
+  _facilityFor(date) {
+    return this.dateFacilities.get(date) ?? this.config.facilityId;
+  }
+
+  _isPaused(facilityId, date) {
+    return this.unavailableDates.get(pauseKey(facilityId, date)) > Date.now();
+  }
+
   _facilityNames(ids) {
     return ids.map(f => `${facilityName(this.config.countryCode, f)}(${f})`).join(', ');
   }
 
   async bookEarliest(sessionHeaders, dates, maxDate) {
-    for (const [date, retryAt] of this.unavailableDates) {
-      if (retryAt <= Date.now()) this.unavailableDates.delete(date);
+    for (const [pause, retryAt] of this.unavailableDates) {
+      if (retryAt <= Date.now()) this.unavailableDates.delete(pause);
     }
-    const candidates = [...new Set(dates)].slice(0, MAX_CANDIDATES);
+    // Up to MAX_CANDIDATES dates are probed. A paused date still goes through the safety checks
+    // in bookAppointment, but sends nothing, so it doesn't use up one of the probes.
+    const candidates = [...new Set(dates)];
+    let probes = 0;
     for (const [i, date] of candidates.entries()) {
+      const paused = this._isPaused(this._facilityFor(date), date);
       const result = await this.bookAppointment(sessionHeaders, date, maxDate);
       switch (result) {
         case 'booked':
@@ -192,6 +209,8 @@ export class Bot {
         case 'stop':
           return null;
         case 'unavailable':
+          if (!paused) probes += 1;
+          if (probes === MAX_CANDIDATES) return null;
           if (i < candidates.length - 1) {
             log(`${date} cannot be booked right now, trying ${candidates[i + 1]}`);
           }
@@ -206,7 +225,7 @@ export class Bot {
   // Only 'unavailable' permits another candidate; submission or safety refusal ends the check.
   async bookAppointment(sessionHeaders, date, maxDate) {
     const { scheduleId, ascFacilityId } = this.config;
-    const facilityId = this.dateFacilities.get(date) ?? this.config.facilityId;
+    const facilityId = this._facilityFor(date);
     const maxTs = maxDate ? parseMaxDate(maxDate) : null;
 
     if (Date.now() < this.bookingRetryAfter) {
@@ -224,17 +243,18 @@ export class Bot {
       return 'stop';
     }
 
-    const retryAt = this.unavailableDates.get(date);
+    const pause = pauseKey(facilityId, date);
+    const retryAt = this.unavailableDates.get(pause);
     if (retryAt > Date.now()) {
       log(`unavailable date ${date} paused until ${new Date(retryAt).toISOString()}`);
       return 'unavailable';
     }
-    this.unavailableDates.delete(date);
+    this.unavailableDates.delete(pause);
     const time = await this.client.checkAvailableTime(sessionHeaders, scheduleId, facilityId, date);
 
     if (!time) {
       log(`no available time slots for date ${date}`);
-      this.unavailableDates.set(date, Date.now() + UNAVAILABLE_RETRY_MS);
+      this.unavailableDates.set(pause, Date.now() + UNAVAILABLE_RETRY_MS);
       return 'unavailable';
     }
 
@@ -242,7 +262,7 @@ export class Bot {
 
     if (ascFacilityId && !asc) {
       const nextRetry = Date.now() + UNAVAILABLE_RETRY_MS;
-      this.unavailableDates.set(date, nextRetry);
+      this.unavailableDates.set(pause, nextRetry);
       log(`no ASC slot for interview ${date} ${time}; retry after ${new Date(nextRetry).toISOString()}`);
       return 'unavailable';
     }

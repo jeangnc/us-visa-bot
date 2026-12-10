@@ -56,7 +56,7 @@ test('CLI stops before starting the bot when required configuration is missing',
 });
 
 const refreshDelays = {
-  '': { min: 180, max: 300, raised: false },
+  '': { min: 60, max: 60, raised: false },
   '240': { min: 240, max: 240, raised: false },
   '120-200': { min: 120, max: 200, raised: false },
   '10': { min: 60, max: 60, raised: true }
@@ -94,7 +94,7 @@ for (const [refreshDelay, expected] of Object.entries(refreshDelays)) {
       consulateWeekdays: [1, 3],
       ascWeekdays: [5],
       refreshDelay: expected,
-      dailyRequestCap: 500
+      dailyRequestCap: 1500
     });
   });
 }

@@ -2,12 +2,13 @@ import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import fs, { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import nock from 'nock';
 import { Bot } from '../src/lib/bot.js';
-import { RequestBudget } from '../src/lib/budget.js';
+import { BudgetError, RequestBudget } from '../src/lib/budget.js';
+import { VisaHttpClient } from '../src/lib/client.js';
 
 const UNCHANGED = { date: '2027-03-04', time: '07:30', text: 'Consular Appointment: 4 March, 2027, 07:30' };
 const config = { scheduleId: '1', facilityId: '89', facilityIds: ['89', '92', '94'], countryCode: 'ca' };
@@ -75,7 +76,7 @@ test('pacing review: a consulate with only out-of-range dates does not stop the 
 test('pacing review: a date paused as unavailable does not stop the round', async t => {
   const { bot, polled } = makeBot({ datesBy: { 89: ['2026-12-01'], 92: ['2026-12-05'], 94: [] } });
   bot.nextOrder = ['89', '92', '94'];
-  bot.unavailableDates.set('2026-12-01', Date.now() + 60_000);
+  bot.unavailableDates.set('89 2026-12-01', Date.now() + 60_000);
   const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
 
   assert.deepEqual(polled, ['89', '92']);
@@ -164,9 +165,88 @@ test('pacing review: the request count persists and ages out after 24 hours', as
   const budget = new RequestBudget(2, file);
   budget.record();
   budget.record();
-  assert.equal(new RequestBudget(2, file).used(), 2, 'a restart keeps the count');
+  budget.release();
+  const restarted = new RequestBudget(2, file);
+  assert.equal(restarted.used(), 2, 'a restart keeps the count');
+  restarted.release();
   t.mock.timers.tick(24 * 3600 * 1000 + 1);
   assert.equal(new RequestBudget(2, file).used(), 0);
+});
+
+async function budgetFile(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'visa-budget-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return join(dir, 'budget.json');
+}
+
+for (const [name, content] of [
+  ['invalid JSON', '[1735689600000,'],
+  ['JSON that is not a list of timestamps', '{"stamps":[1]}'],
+  ['a list with a non-number', '[1735689600000,"x"]']
+]) {
+  test(`pacing review: a budget file with ${name} stops checks instead of starting from zero`, async t => {
+    const file = await budgetFile(t);
+    writeFileSync(file, content);
+    const budget = new RequestBudget(500, file);
+    await assert.rejects(budget.wait(), BudgetError);
+    assert.doesNotThrow(() => budget.record(), 'counting a request already sent never throws');
+    assert.equal(readFileSync(file, 'utf8'), content, 'the unreadable file is left for the user to inspect');
+  });
+}
+
+test('pacing review: a failed save stops later checks, keeps the last good file and never interrupts recording', async t => {
+  const file = await budgetFile(t);
+  const budget = new RequestBudget(500, file);
+  budget.record();
+  const rename = t.mock.method(fs, 'renameSync', () => { throw new Error('disk full'); });
+  assert.doesNotThrow(() => budget.record());
+  await assert.rejects(budget.wait(), /cannot save .*disk full/);
+  rename.mock.restore();
+  assert.deepEqual(fs.readdirSync(join(file, '..')).sort(), ['budget.json', 'budget.json.lock'], 'no temporary file is left behind');
+
+  budget.release();
+  const reloaded = new RequestBudget(500, file);
+  assert.equal(reloaded.used(), 1, 'the reload sees the last complete save');
+  await reloaded.wait();
+});
+
+test('pacing review: a second budget on the same file is refused, so two bots cannot spend one allowance', async t => {
+  const file = await budgetFile(t);
+  const first = new RequestBudget(500, file);
+  const second = new RequestBudget(500, file);
+  await assert.rejects(second.wait(), /another bot \(pid \d+\) is using/);
+  first.record();
+  second.record();
+  first.record();
+  first.release();
+  assert.equal(new RequestBudget(500, file).used(), 2, 'only the owner wrote the file');
+});
+
+test('pacing review: another running process holding the budget is refused; a lock left by a stopped one is taken over', async t => {
+  const file = await budgetFile(t);
+  const owner = new RequestBudget(500, file);
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import { RequestBudget } from ${JSON.stringify(new URL('../src/lib/budget.js', import.meta.url).href)};
+    await new RequestBudget(500, ${JSON.stringify(file)}).wait().then(() => console.log('ran'), err => console.log(err.message));
+  `], { encoding: 'utf8', timeout: 15000 });
+  assert.match(child.stdout, new RegExp(`another bot \\(pid ${process.pid}\\)`));
+  owner.release();
+
+  const stopped = spawnSync(process.execPath, ['-e', '']).pid;
+  writeFileSync(`${file}.lock`, String(stopped));
+  const next = new RequestBudget(500, file);
+  await next.wait();
+  assert.equal(readFileSync(`${file}.lock`, 'utf8'), String(process.pid));
+});
+
+test('pacing review: the bot shares one budget across its restarts', async t => {
+  const file = await budgetFile(t);
+  const a = RequestBudget.shared(500, file);
+  const b = RequestBudget.shared(800, file);
+  t.after(() => a.release());
+  assert.equal(a, b);
+  assert.equal(a.cap, 800);
+  await a.wait();
 });
 
 test('pacing review: a full cap waits before checking but never holds up a booking in progress', async t => {
@@ -204,6 +284,96 @@ test('pacing review: every request the client sends is counted, booking included
   assert.equal(bot.budget.used(), 1);
   assert.ok(existsSync(file));
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).length, 1);
+});
+
+test('pacing review: each redirect hop and failed attempt is counted, and a booking POST is sent once', async () => {
+  const client = new VisaHttpClient('ca', 'ci@example.invalid', 'fake');
+  let count = 0;
+  client.onRequest = () => { count += 1; };
+  const site = nock('https://ais.usvisa-info.com');
+
+  site.get('/a').reply(302, '', { Location: '/b' }).get('/b').reply(302, '', { Location: '/c' }).get('/c').reply(200, 'ok');
+  assert.equal((await client._anonymousRequest('https://ais.usvisa-info.com/a')).status, 200);
+  assert.equal(count, 3, 'three HTTP requests, three entries');
+
+  count = 0;
+  site.post('/book').once().reply(302, '', { Location: '/done' }).get('/done').reply(200, 'ok');
+  assert.equal((await client._submitFormWithRedirect('https://ais.usvisa-info.com/book', {}, { a: '1' })).status, 200);
+  assert.equal(count, 2);
+  assert.ok(site.isDone(), 'the POST was sent exactly once');
+
+  count = 0;
+  site.get('/down').replyWithError('socket hang up');
+  await assert.rejects(client._anonymousRequest('https://ais.usvisa-info.com/down'));
+  assert.equal(count, 1, 'a failed attempt still counts');
+});
+
+test('pacing review: a date paused at one consulate is still tried at another that offers it', async t => {
+  const date = '2026-12-10';
+  const { bot, timeLookups, booked } = makeBot({ datesBy: { 89: [date], 92: [], 94: [] }, times: {} });
+  bot.nextOrder = ['89', '92', '94'];
+  let dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
+  assert.equal(await bot.bookEarliest({}, dates, null), null);
+  assert.ok(bot._isPaused('89', date));
+  assert.ok(!bot._isPaused('92', date), 'the pause belongs to Calgary only');
+
+  const next = makeBot({ datesBy: { 89: [date], 92: [date], 94: [] }, times: { [`92 ${date}`]: '08:00' } });
+  next.bot.unavailableDates = bot.unavailableDates;
+  next.bot.nextOrder = ['89', '92', '94'];
+  dates = await withClock(t, () => next.bot.checkAvailableDates({}, '2027-03-04', null, null));
+  assert.equal(await next.bot.bookEarliest({}, dates, null), date);
+  assert.deepEqual(next.timeLookups, [['92', date]], 'no time lookup at the paused consulate');
+  assert.deepEqual(next.booked[0].slice(1, 5), ['1', '92', date, '08:00']);
+  assert.deepEqual(timeLookups, [['89', date]]);
+  assert.equal(booked.length, 0);
+});
+
+test('pacing review: paused dates do not use up the three probes before a bookable date at another consulate', async t => {
+  const paused = ['2026-12-01', '2026-12-02', '2026-12-03'];
+  const { bot, polled, timeLookups, booked } = makeBot({
+    datesBy: { 89: paused, 92: ['2026-12-04'], 94: [] },
+    times: { '92 2026-12-04': '09:00' }
+  });
+  for (const d of paused) bot.unavailableDates.set(`89 ${d}`, Date.now() + 60_000);
+  bot.nextOrder = ['89', '92', '94'];
+  const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
+  assert.deepEqual(polled, ['89', '92']);
+  assert.equal(await bot.bookEarliest({}, dates, null), '2026-12-04');
+  assert.deepEqual(timeLookups, [['92', '2026-12-04']]);
+  assert.equal(booked.length, 1);
+});
+
+test('pacing review: paused dates are still refused by the safety checks before being skipped', async () => {
+  const { bot, timeLookups } = makeBot({ datesBy: { 89: ['2026-12-01', '2026-12-02'] } });
+  bot.unavailableDates.set('89 2026-12-01', Date.now() + 60_000);
+  bot.bookingRetryAfter = Date.now() + 60_000;
+  assert.equal(await bot.bookEarliest({}, ['2026-12-01', '2026-12-02'], null), null);
+  assert.deepEqual(timeLookups, [], 'the POST backoff stops the check before any probe');
+});
+
+test('pacing review: an unusable request budget stops the bot instead of retrying the sign-in', () => {
+  const src = path => JSON.stringify(new URL(`../src/${path}`, import.meta.url).href);
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import { botCommand } from ${src('commands/bot.js')};
+    import { Bot } from ${src('lib/bot.js')};
+    import { BudgetError } from ${src('lib/budget.js')};
+    let logins = 0;
+    Bot.prototype.initialize = async () => { logins++; throw new BudgetError('request budget unusable: test'); };
+    process.on('exit', () => console.log('logins=' + logins));
+    await botCommand({ current: '2027-03-04' });
+  `], {
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      EMAIL: 'ci@example.invalid', PASSWORD: 'fake-password', SCHEDULE_ID: '1', COUNTRY_CODE: 'ca',
+      FACILITY_ID: '89', ASC_FACILITY_ID: '', MAX_DATE: '', CONSULATE_WEEKDAYS: '', ASC_WEEKDAYS: '',
+      REFRESH_DELAY: '', DAILY_REQUEST_CAP: ''
+    }
+  });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /request budget unusable: test/);
+  assert.match(result.stdout, /logins=1/);
 });
 
 function runConfig(env) {

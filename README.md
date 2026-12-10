@@ -53,8 +53,8 @@ ASC_FACILITY_ID=your_asc_facility_id   # only in countries with an ASC appointme
 MAX_DATE=2026-11-30                    # optional
 CONSULATE_WEEKDAYS=mon,wed             # optional, defaults to all
 ASC_WEEKDAYS=all                       # optional, defaults to all
-REFRESH_DELAY=180-300                  # optional, seconds or a random range
-DAILY_REQUEST_CAP=500                  # optional
+REFRESH_DELAY=60                       # optional, seconds or a random range
+DAILY_REQUEST_CAP=1500                 # optional
 ```
 
 See [.env.example](.env.example) for a commented template.
@@ -72,8 +72,8 @@ See [.env.example](.env.example) for a commented template.
 | `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
 | `CONSULATE_WEEKDAYS` | Allowed interview weekdays | Optional: comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all` (default). Example: `mon,wed` |
 | `ASC_WEEKDAYS` | Allowed ASC weekdays | Optional, same format as `CONSULATE_WEEKDAYS`; independent of the interview restriction. A restricted list requires `ASC_FACILITY_ID` |
-| `REFRESH_DELAY` | Seconds between checks: a number, or a range such as `180-300` for a random wait each time | Optional, defaults to `180-300`. Values under 60 are raised to 60: short delays get the account soft-banned sooner, see [Rate Limiting](#rate-limiting-soft-ban) |
-| `DAILY_REQUEST_CAP` | Most requests the bot may send in any rolling 24 hours | Optional, defaults to `500`. Every request counts, booking included; when the cap is reached the bot waits before signing in or checking dates again. The count is kept in `.request-budget.json` across restarts |
+| `REFRESH_DELAY` | Seconds between checks: a number, or a range such as `60-120` for a random wait each time | Optional, defaults to `60`. Values under 60 are raised to 60: short delays get the account soft-banned sooner, see [Rate Limiting](#rate-limiting-soft-ban) |
+| `DAILY_REQUEST_CAP` | Most requests the bot may send in any rolling 24 hours | Optional, defaults to `1500`. A 60 s delay is about 1,440 date checks a day for one consulate, before sign-in, time lookups and booking. Every request counts, booking included; when the cap is reached the bot waits before signing in or checking dates again. The count is kept in `.request-budget.json` across restarts; if that file can't be read or saved, or another bot is already using it, the bot stops instead of polling uncounted |
 
 ### Finding Your Facility IDs
 
@@ -187,7 +187,7 @@ Sources (community reports, not official): [gist comments on ban length and inte
 
 The bot will:
 1. **Log in** to your account using provided credentials
-2. **Check** each of your facilities in a new random order every round, with a random 5–12 s pause between them, then wait a random `REFRESH_DELAY` before the next round
+2. **Check** each of your facilities in a new random order every round, with a random 5–12 s pause between them, then wait `REFRESH_DELAY` (random if a range) before the next round
 3. **Compare** found dates against your constraints:
    - Must be earlier than current date (`-c`)
    - Must be after minimum date (`-m`) if specified

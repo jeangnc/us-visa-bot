@@ -59,8 +59,8 @@ export function getConfig() {
     maxDate: process.env.MAX_DATE,
     consulateWeekdays: parseWeekdays(process.env.CONSULATE_WEEKDAYS, 'CONSULATE_WEEKDAYS'),
     ascWeekdays: parseWeekdays(process.env.ASC_WEEKDAYS, 'ASC_WEEKDAYS'),
-    refreshDelay: parseRefreshDelay(process.env.REFRESH_DELAY || '180-300'),
-    dailyRequestCap: parseRequestCap(process.env.DAILY_REQUEST_CAP || 500)
+    refreshDelay: parseRefreshDelay(process.env.REFRESH_DELAY || '60'),
+    dailyRequestCap: parseRequestCap(process.env.DAILY_REQUEST_CAP || 1500)
   };
 
   validateConfig(config);
