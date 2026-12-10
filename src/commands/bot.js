@@ -4,7 +4,7 @@ import { Bot, BookingVerificationError, nextMaxDate } from '../lib/bot.js';
 import { BookingSubmissionError } from '../lib/client.js';
 import { BudgetExhaustedError, BudgetStateError, RequestBudget } from '../lib/budget.js';
 import { RunControl, StopRequestedError } from '../lib/run-control.js';
-import { getConfig, WEEKDAYS } from '../lib/config.js';
+import { getConfig, WEEKDAYS, MIN_REFRESH_DELAY } from '../lib/config.js';
 import { log, isSocketHangupError, parseDate } from '../lib/utils.js';
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -30,6 +30,9 @@ export async function botCommand(options) {
     }
 
     log(`Initializing with current date ${currentBookedDate}`);
+    if (config.refreshDelay.raised) {
+      log(`REFRESH_DELAY below the ${MIN_REFRESH_DELAY}s floor; waiting ${config.refreshDelay.min}-${config.refreshDelay.max}s between checks`);
+    }
     if (maxDate) log(`Max date: ${maxDate}`);
     if (options.target) log(`Target date: ${options.target}`);
     if (options.min) log(`Minimum date: ${options.min}`);

@@ -257,12 +257,12 @@ test('owner feedback: a successful availability read resets exponential failure 
       return ['2037-01-01'];
     };
     globalThis.setTimeout = (callback, delay) => {
-      if (delay !== 31000) delays.push(delay);
+      if (delay !== 90000) delays.push(delay);
       mock.timers.tick(delay);
       queueMicrotask(callback);
     };
     await botCommand({ current: '2036-03-04' });
-  `, undefined, { REFRESH_DELAY: '31' });
+  `, undefined, { REFRESH_DELAY: '90' });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [30000, 60000, 30000, 60000]);
 });
@@ -1417,7 +1417,7 @@ test('candidate review: unknown booking outcomes are surfaced rather than treate
   assert.equal(attempt.mock.callCount(), 1);
 });
 
-for (const [refreshDelay, expected] of [['100-200', 125000], ['30', 30000]]) {
+for (const [refreshDelay, expected] of [['100-200', 125000], ['5-20', 60000]]) {
   test(`pacing review: REFRESH_DELAY ${refreshDelay} waits ${expected / 1000}s between checks`, () => {
     const result = runCommand(`
       const delays = [];
@@ -1439,5 +1439,6 @@ for (const [refreshDelay, expected] of [['100-200', 125000], ['30', 30000]]) {
     `, undefined, { REFRESH_DELAY: refreshDelay });
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [expected, expected]);
+    if (refreshDelay === '5-20') assert.match(result.stdout, /below the 60s floor/);
   });
 }

@@ -4,16 +4,21 @@ dotenv.config();
 
 export const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
 
+export const MIN_REFRESH_DELAY = 60;
+
 export function parseRefreshDelay(value) {
-  const text = String(value ?? '').trim() || '60';
-  const match = text.match(/^(\d+)(?:-(\d+))?$/);
-  const min = match && Number(match[1]);
-  const max = match && Number(match[2] ?? match[1]);
-  if (!match || !Number.isSafeInteger(min) || !Number.isSafeInteger(max) ||
-      min < 30 || max < min || max * 1000 > 2147483647) {
-    throw new RangeError('REFRESH_DELAY must be seconds (at least 30) or a range such as 60-90');
+  const parts = String(value).split('-').map(part => part.trim());
+  const [min, max = min] = parts.map(Number);
+  if (parts.length > 2 || parts.some(part => part === '') ||
+      !Number.isFinite(min) || !Number.isFinite(max) || min < 0 ||
+      max < min || max * 1000 > 2147483647) {
+    throw new RangeError(`REFRESH_DELAY must be seconds or a range such as 60-90 within the supported timer limit; got ${shown(value)}`);
   }
-  return { min, max };
+  return {
+    min: Math.max(min, MIN_REFRESH_DELAY),
+    max: Math.max(max, MIN_REFRESH_DELAY),
+    raised: min < MIN_REFRESH_DELAY
+  };
 }
 
 function positiveInteger(value, name) {
@@ -70,7 +75,7 @@ export function getConfig() {
     maxDate: process.env.MAX_DATE,
     consulateWeekdays: parseWeekdays(process.env.CONSULATE_WEEKDAYS, 'CONSULATE_WEEKDAYS'),
     ascWeekdays: parseWeekdays(process.env.ASC_WEEKDAYS, 'ASC_WEEKDAYS'),
-    refreshDelay: parseRefreshDelay(process.env.REFRESH_DELAY),
+    refreshDelay: parseRefreshDelay(process.env.REFRESH_DELAY || '60'),
     stopAfterBooking: boolean(process.env.STOP_AFTER_BOOKING, 'STOP_AFTER_BOOKING'),
     maxBookings: positiveInteger(process.env.MAX_BOOKINGS, 'MAX_BOOKINGS'),
     dailyRequestCap: positiveInteger(process.env.DAILY_REQUEST_CAP, 'DAILY_REQUEST_CAP') ?? 1500

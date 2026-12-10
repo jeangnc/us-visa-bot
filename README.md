@@ -59,6 +59,10 @@ ASC_WEEKDAYS=all                       # optional, defaults to all
 
 See [.env.example](.env.example) for a commented template.
 
+The template enables `STOP_AFTER_BOOKING=true` and `MAX_BOOKINGS=2`. With both set,
+the bot stops after one confirmed booking; set `STOP_AFTER_BOOKING=false` to use
+the two-booking limit. Omitting both settings retains unlimited confirmed bookings.
+
 ### Finding Your Configuration Values
 
 | Variable | Description | How to Find |
@@ -72,7 +76,7 @@ See [.env.example](.env.example) for a commented template.
 | `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
 | `CONSULATE_WEEKDAYS` | Allowed interview weekdays | Optional: comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all` (default). Example: `mon,wed` |
 | `ASC_WEEKDAYS` | Allowed ASC weekdays | Optional, same format as `CONSULATE_WEEKDAYS`; independent of the interview restriction. A restricted list requires `ASC_FACILITY_ID` |
-| `REFRESH_DELAY` | Seconds between checks | Optional, defaults to `60`. A whole number at least `30`, or a range such as `60-90` |
+| `REFRESH_DELAY` | Seconds between checks | Optional, defaults to `60`. A number or a range such as `60-90`; values below `60` are raised to `60` and logged, as on main |
 | `DAILY_REQUEST_CAP` | Rolling 24-hour request allowance | Optional positive whole number, defaults to `1500`; tracked automatically and preserved across restarts |
 | `STOP_AFTER_BOOKING` | Stop after one confirmed booking | Optional, defaults to `false`; accepts `true/false`, `yes/no`, or `1/0` |
 | `MAX_BOOKINGS` | Confirmed bookings allowed during this run | Optional positive whole number; no count limit by default. `STOP_AFTER_BOOKING=true` takes precedence |
@@ -189,9 +193,9 @@ Sources (community reports, not official): [gist comments on ban length and inte
 
 ### Automatic request controls
 
-No manual pacing configuration is required. The defaults are one monitoring cycle every **60 seconds** and **1,500 HTTP attempts per rolling 24 hours**. These are local operating policies, not official website limits or a guarantee against blocking. Existing intervals below 30 seconds now fail clearly before login; update old `REFRESH_DELAY=3` settings.
+No manual pacing configuration is required. The defaults are one monitoring cycle every **60 seconds** and **1,500 HTTP attempts per rolling 24 hours**. These are local operating policies, not official website limits or a guarantee against blocking. Existing intervals below 60 seconds are raised to 60 seconds and logged, preserving the policy already on main.
 
-An optional range such as `REFRESH_DELAY=60-90` chooses a new whole-second gap each monitoring cycle. It does not insert random delays between booking and confirmation steps.
+An optional range such as `REFRESH_DELAY=60-90` chooses a new gap each monitoring cycle. It does not insert random delays between booking and confirmation steps.
 
 The allowance counts actual HTTP attempts, including login, redirects, failures, booking, and verification. When it is exhausted before submission, the bot prints when monitoring can resume and re-establishes the session before preparing new work. It does not replay a prepared booking form after a long allowance wait.
 
@@ -284,7 +288,7 @@ npm run watch                                                     # terminal 2: 
 - ✅ **Verified bookings** - Stops if the site does not confirm a booking, instead of retrying blindly
 - ✅ **POST backoff** - Proven unchanged rejections wait at least five minutes before another booking submission
 - ✅ **Graceful exit** - Stops automatically when target is reached
-- ✅ **Rate-limit friendly** - A configurable wait between checks with a 30 s minimum, and a rolling 24 h request cap (`DAILY_REQUEST_CAP`) kept across restarts
+- ✅ **Rate-limit friendly** - A configurable wait between checks with a 60 s minimum, and a rolling 24 h request cap (`DAILY_REQUEST_CAP`) kept across restarts
 - ✅ **Error recovery** - Backs off session failures and pauses for one hour after at least three empty date responses spanning five minutes
 - ✅ **Secure credentials** - Uses environment variables for sensitive data
 

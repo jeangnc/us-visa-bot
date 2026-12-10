@@ -37,7 +37,7 @@ function runNode(args, env = {}) {
 }
 
 for (const [name, value] of [
-  ['REFRESH_DELAY', '29'], ['REFRESH_DELAY', '5-20'], ['REFRESH_DELAY', '90-60'], ['REFRESH_DELAY', 'Infinity'],
+  ['REFRESH_DELAY', '90-60'], ['REFRESH_DELAY', 'Infinity'],
   ['REFRESH_DELAY', '9999999999999'], ['STOP_AFTER_BOOKING', 'treu'],
   ['MAX_BOOKINGS', '0'], ['MAX_BOOKINGS', '1.5'], ['DAILY_REQUEST_CAP', '-1']
 ]) {
@@ -64,7 +64,7 @@ test('operations config: accepts a random polling range and explicit limits', ()
   });
   assert.equal(result.status, 0, result.stderr);
   const config = JSON.parse(result.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(config.refreshDelay, { min: 60, max: 90 });
+  assert.deepEqual(config.refreshDelay, { min: 60, max: 90, raised: false });
   assert.equal(config.stopAfterBooking, true);
   assert.equal(config.maxBookings, 2);
   assert.equal(config.dailyRequestCap, 500);
@@ -96,8 +96,13 @@ test('CLI stops before starting the bot when required configuration is missing',
   assert.doesNotMatch(result.stdout, /Logging in/);
 });
 
-for (const refreshDelay of ['', '45']) {
-  test(`configuration loads explicit values with ${refreshDelay ? 'a custom' : 'the default'} refresh delay`, () => {
+for (const [refreshDelay, expected] of Object.entries({
+  '': { min: 60, max: 60, raised: false },
+  '29': { min: 60, max: 60, raised: true },
+  '5-20': { min: 60, max: 60, raised: true },
+  '45-90': { min: 60, max: 90, raised: true }
+})) {
+  test(`configuration preserves the upstream polling floor with ${refreshDelay || 'the default'} refresh delay`, () => {
     const result = runNode([
       '--input-type=module',
       '--eval',
@@ -127,7 +132,7 @@ for (const refreshDelay of ['', '45']) {
       maxDate: '2030-06-30',
       consulateWeekdays: [1, 3],
       ascWeekdays: [5],
-      refreshDelay: { min: refreshDelay ? 45 : 60, max: refreshDelay ? 45 : 60 },
+      refreshDelay: expected,
       stopAfterBooking: false,
       maxBookings: null,
       dailyRequestCap: 1500
