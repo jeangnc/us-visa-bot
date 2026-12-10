@@ -51,14 +51,36 @@ async function withClock(t, run) {
   return result;
 }
 
-test('pacing review: every consulate is checked once per round and dates are merged earliest first', async t => {
-  const { bot, polled } = makeBot({ datesBy: { 89: ['2026-12-20', '2027-05-01'], 92: [], 94: ['2026-12-10', '2026-12-20'] } });
+test('pacing review: the round stops at the first consulate with dates in range, so booking is not delayed', async t => {
+  const { bot, polled } = makeBot({ datesBy: { 89: ['2026-12-20', '2026-12-10', '2027-05-01'], 92: ['2026-12-01'], 94: [] } });
+  bot.nextOrder = ['89', '92', '94'];
   const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
 
-  assert.deepEqual([...polled].sort(), ['89', '92', '94']);
+  assert.deepEqual(polled, ['89'], 'the other consulates wait for the next round');
+  assert.deepEqual(dates, ['2026-12-10', '2026-12-20']);
+  assert.equal(bot.dateFacilities.get('2026-12-10'), '89');
+  assert.equal(bot.emptyStreak, 0);
+});
+
+test('pacing review: a consulate with only out-of-range dates does not stop the round', async t => {
+  const { bot, polled } = makeBot({ datesBy: { 89: ['2027-05-01'], 92: [], 94: ['2026-12-10', '2026-12-20'] } });
+  bot.nextOrder = ['89', '92', '94'];
+  const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
+
+  assert.deepEqual(polled, ['89', '92', '94']);
   assert.deepEqual(dates, ['2026-12-10', '2026-12-20']);
   assert.equal(bot.dateFacilities.get('2026-12-10'), '94');
-  assert.equal(bot.dateFacilities.get('2026-12-20'), polled.find(f => f !== '92'), 'a date offered twice keeps the consulate polled first');
+});
+
+test('pacing review: a date paused as unavailable does not stop the round', async t => {
+  const { bot, polled } = makeBot({ datesBy: { 89: ['2026-12-01'], 92: ['2026-12-05'], 94: [] } });
+  bot.nextOrder = ['89', '92', '94'];
+  bot.unavailableDates.set('2026-12-01', Date.now() + 60_000);
+  const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
+
+  assert.deepEqual(polled, ['89', '92']);
+  assert.deepEqual(dates, ['2026-12-01', '2026-12-05']);
+  assert.equal(bot.dateFacilities.get('2026-12-05'), '92');
 });
 
 test('pacing review: consulates are spaced at least five seconds apart within a round', async t => {
@@ -81,23 +103,25 @@ test('pacing review: consulates are spaced at least five seconds apart within a 
 
 test('pacing review: the booking goes to the consulate that offered the date', async t => {
   const { bot, booked } = makeBot({
-    datesBy: { 89: ['2027-01-15'], 92: [], 94: ['2026-12-10'] },
+    datesBy: { 89: ['2027-05-01'], 92: [], 94: ['2026-12-10'] },
     times: { '94 2026-12-10': '08:30' }
   });
+  bot.nextOrder = ['89', '92', '94'];
   const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
   assert.equal(await bot.bookEarliest({}, dates, null), '2026-12-10');
   assert.equal(booked.length, 1);
   assert.deepEqual(booked[0].slice(1, 5), ['1', '94', '2026-12-10', '08:30']);
 });
 
-test('pacing review: candidates across consulates share the three-date limit and one submission', async t => {
+test('pacing review: candidates from consulates keep the three-date limit and one submission', async t => {
   const { bot, timeLookups, booked } = makeBot({
-    datesBy: { 89: ['2026-12-01', '2026-12-03'], 92: ['2026-12-02', '2026-12-04'], 94: [] },
+    datesBy: { 89: [], 92: ['2026-12-01', '2026-12-03', '2026-12-02', '2026-12-04'], 94: ['2026-11-30'] },
     times: { '92 2026-12-04': '09:00' }
   });
+  bot.nextOrder = ['89', '92', '94'];
   const dates = await withClock(t, () => bot.checkAvailableDates({}, '2027-03-04', null, null));
   assert.equal(await bot.bookEarliest({}, dates, null), null);
-  assert.deepEqual(timeLookups, [['89', '2026-12-01'], ['92', '2026-12-02'], ['89', '2026-12-03']]);
+  assert.deepEqual(timeLookups, [['92', '2026-12-01'], ['92', '2026-12-02'], ['92', '2026-12-03']]);
   assert.equal(booked.length, 0, 'the fourth date is never tried in the same check');
 });
 

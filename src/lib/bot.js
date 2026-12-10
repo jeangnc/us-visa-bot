@@ -73,7 +73,9 @@ export class Bot {
     return (await this.checkAvailableDates(sessionHeaders, currentBookedDate, minDate, maxDate))[0] ?? null;
   }
 
-  // Checks each consulate in turn and returns the valid dates of all of them, earliest first.
+  // Checks each consulate in turn and returns the valid dates of the first one that has any,
+  // earliest first: speed matters more than comparing cities, since a booked date can still be
+  // moved earlier in a later round. The remaining consulates wait for the next round.
   // With several consulates, a round only counts as an empty date list when every consulate
   // returned none: one consulate without dates is normal, all of them at once is the soft-ban pattern.
   async checkAvailableDates(sessionHeaders, currentBookedDate, minDate, maxDate) {
@@ -132,6 +134,13 @@ export class Bot {
           this.dateFacilities.set(date, facilityId);
           goodDates.push(date);
         }
+      }
+
+      // Dates paused as unavailable don't count, or a stale date could keep the round from the other consulates
+      const usable = goodDates.some(d => !(this.unavailableDates.get(d) > Date.now()));
+      if (usable && i < facilities.length - 1) {
+        log(`${at}has dates in range, the other consulates wait for the next round`);
+        break;
       }
     }
 
