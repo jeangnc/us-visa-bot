@@ -11,7 +11,7 @@ const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const COOLDOWN = 3600;
 
 export async function botCommand(options) {
-  let control, budget, bot;
+  let control, budget, bot, sessionClient;
   let exitCode = 0;
   try {
     const config = getConfig();
@@ -47,6 +47,7 @@ export async function botCommand(options) {
       bot = new Bot(config, { ...options, budget, control });
       try {
         const sessionHeaders = await bot.initialize();
+        if (bot.client.sessionHeaders) sessionClient = bot.client;
         while (!control.stopping) {
           const today = new Date();
           today.setHours(0, 0, 0, 0);
@@ -122,9 +123,10 @@ export async function botCommand(options) {
       exitCode = 1;
     }
   } finally {
-    if (bot?.client.sessionHeaders) {
+    const logoutClient = bot?.client.sessionHeaders ? bot.client : sessionClient;
+    if (logoutClient?.sessionHeaders) {
       try {
-        const result = await bot.client.logout();
+        const result = await logoutClient.logout();
         log(`Logout ${result.confirmed ? 'confirmed' : 'NOT confirmed'}: ${result.detail}`);
         if (!result.confirmed) exitCode = 1;
       } catch (error) {

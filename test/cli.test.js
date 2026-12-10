@@ -23,7 +23,9 @@ const emptyConfig = {
 
 function runNode(args, env = {}) {
   const blocker = 'data:text/javascript,' + encodeURIComponent(
-    `import nock from ${JSON.stringify(import.meta.resolve('nock'))}; nock.disableNetConnect();`
+    `import nock from ${JSON.stringify(import.meta.resolve('nock'))};
+     nock.disableNetConnect();
+     nock.emitter.on('no match', () => { console.log('UNEXPECTED WEBSITE REQUEST'); process.exit(0); });`
   );
   const result = spawnSync(process.execPath, ['--import', blocker, ...args], {
     encoding: 'utf8',

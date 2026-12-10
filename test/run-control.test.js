@@ -265,3 +265,22 @@ test('operations: an accounting failure after submission finishes verification a
   assert.match(result.stderr, /Another bot/);
   assert.match(result.stdout, /LOGINS 1/);
 });
+
+test('operations: a failed replacement login does not lose the last known session during cleanup', async t => {
+  const result = await command(t, fakeSession + `
+    VisaHttpClient.prototype.login = async function () {
+      if (++logins === 2) throw new Error('Replacement login failed');
+      this.sessionHeaders = { Cookie: '_yatri_session=last-known' };
+      return this.sessionHeaders;
+    };
+    VisaHttpClient.prototype.checkAvailableDate = async () => { throw new Error('Session error'); };
+    globalThis.setTimeout = callback => {
+      if (logins >= 2) process.emit('SIGINT');
+      queueMicrotask(callback);
+      return 0;
+    };
+    await botCommand({ current: '2036-03-04', stateDirectory });
+  `);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal((result.stdout.match(/^LOGOUT$/gm) || []).length, 1, result.stdout + result.stderr);
+});

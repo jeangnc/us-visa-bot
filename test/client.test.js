@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { beforeEach, test } from 'node:test';
 import nock from 'nock';
 import { BookingSubmissionError, VisaHttpClient } from '../src/lib/client.js';
@@ -411,11 +412,14 @@ test('operations HTTP: booking redirects that would replay POST are fatal, not a
   const directory = await mkdtemp(join(tmpdir(), 'visa-redirect-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   client.control = new RunControl({ directory });
+  let attempts = 0;
+  client.budget = { admit: async () => { attempts++; } };
   nock(origin).get(`${prefix}/schedule/123/appointment`).query(true)
     .reply(200, appointmentForm, { 'Set-Cookie': '_yatri_session=form; Path=/' })
     .post(`${prefix}/schedule/123/appointment`)
     .reply(307, '', { Location: `${prefix}/schedule/123/appointment` });
   await assert.rejects(client.book(headers, '123', '456', '2030-06-01', '09:00'), BookingSubmissionError);
+  assert.equal(attempts, 2, 'The form GET and one POST are the only allowed attempts');
 });
 
 test('operations logout: uses the returned cookie and proves same-origin sign-in redirect', async () => {
@@ -455,7 +459,10 @@ test('operations logout: failed sign-out is not confirmed or retried', async () 
 
 test('operations HTTP: a hanging response hits the request deadline', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const scope = nock(origin).get('/slow').delay(120000).reply(200, 'late');
+  const body = new PassThrough();
+  body.write('partial response');
+  t.after(() => body.destroy());
+  const scope = nock(origin).get('/slow').reply(200, body);
   const requested = new Promise(resolve => scope.on('request', resolve));
   let settled = false;
   const result = client._anonymousRequest(origin + '/slow').then(
@@ -499,7 +506,10 @@ test('operations logout: a stopping run with exhausted allowance can still verif
 test('operations logout: the entire sequence has one sixty-second deadline', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   client.sessionHeaders = { ...headers };
-  const scope = nock(origin).get(`${prefix}/users/sign_out`).delay(120000).reply(200, 'late');
+  const body = new PassThrough();
+  body.write('partial response');
+  t.after(() => body.destroy());
+  const scope = nock(origin).get(`${prefix}/users/sign_out`).reply(200, body);
   const requested = new Promise(resolve => scope.on('request', resolve));
   let settled = false;
   const result = client.logout().then(outcome => { settled = true; return outcome; });
