@@ -39,12 +39,13 @@ export class RequestBudget {
       } catch (error) {
         throw new BudgetStateError('Request allowance state is corrupt; repair it before restarting', { cause: error });
       }
-      if (!state || state.version !== 1 || !Array.isArray(state.requests) ||
-          state.requests.some((time, i) => !Number.isSafeInteger(time) || time < 0 ||
-            time > budget.now() || (i > 0 && time < state.requests[i - 1]))) {
+      const requests = Array.isArray(state) ? state : state?.version === 1 ? state.requests : null;
+      if (!Array.isArray(requests) ||
+          requests.some((time, i) => !Number.isSafeInteger(time) || time < 0 ||
+            time > budget.now() || (i > 0 && time < requests[i - 1]))) {
         throw new BudgetStateError('Request allowance state is invalid; repair it before restarting');
       }
-      budget.requests = state.requests;
+      budget.requests = requests;
     }
     budget.prune();
     await budget.save();
@@ -54,6 +55,11 @@ export class RequestBudget {
   prune() {
     const cutoff = this.now() - WINDOW_MS;
     this.requests = this.requests.filter(time => time > cutoff);
+  }
+
+  used() {
+    this.prune();
+    return this.requests.length;
   }
 
   async save() {

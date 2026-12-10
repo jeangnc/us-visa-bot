@@ -40,9 +40,12 @@ export async function botCommand(options) {
       log(`Weekdays: interview ${days(config.consulateWeekdays)}; ASC ${days(config.ascWeekdays)}`);
     }
 
-    const directory = options.stateDirectory ?? ROOT;
-    control = await RunControl.open({ directory });
-    budget = await RequestBudget.open(config.dailyRequestCap, { file: join(directory, '.request-budget.json') });
+    const file = options.stateDirectory
+      ? join(options.stateDirectory, '.request-budget.json')
+      : process.env.REQUEST_BUDGET_FILE ?? join(ROOT, '.request-budget.json');
+    const directory = options.stateDirectory ?? dirname(file);
+    control = await RunControl.open({ directory, legacyFile: `${file}.lock` });
+    budget = await RequestBudget.open(config.dailyRequestCap, { file });
 
     sessions: while (!control.stopping) {
       bot = new Bot(config, { ...options, budget, control });
@@ -93,7 +96,9 @@ export async function botCommand(options) {
           }
           if (budget.failure) throw budget.failure;
           const { min, max } = config.refreshDelay;
-          await control.wait(min + Math.floor(Math.random() * (max - min + 1)));
+          const delay = min + Math.floor(Math.random() * (max - min + 1));
+          log(`sleeping ${delay.toFixed(1)}s`);
+          await control.wait(delay);
         }
       } catch (error) {
         options = { ...options, unavailableDates: [...bot.unavailableDates] };

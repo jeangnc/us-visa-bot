@@ -150,7 +150,7 @@ test('owner feedback: three rapid empty responses do not pause before five minut
     assert.equal(logins, 1);
     console.log('rapid empties do not pause');
     process.exit(0);
-  `);
+  `, undefined, { REFRESH_DELAY: '60' });
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /rapid empties do not pause/);
 });
@@ -1381,7 +1381,7 @@ for (const [description, date, maxDate, overrides, next] of [
 ]) {
   test(`candidate review: cached unavailable date cannot bypass the ${description} guard`, async t => {
     const { bot, booked } = makeBot({ overrides });
-    bot.unavailableDates.set(date, Date.now() + 300000);
+    bot.unavailableDates.set(`${bot.config.facilityId} ${date}`, Date.now() + 300000);
     const times = t.mock.method(bot.client, 'checkAvailableTime', async () => '08:30');
     const asc = t.mock.method(bot, 'findAscSlot', async () => null);
     assert.equal(await bot.bookAppointment({}, date, maxDate), 'stop');
@@ -1416,3 +1416,28 @@ test('candidate review: unknown booking outcomes are surfaced rather than treate
   await assert.rejects(bot.bookEarliest({}, ['2026-11-10', '2026-11-11']), /Unknown booking outcome/);
   assert.equal(attempt.mock.callCount(), 1);
 });
+
+for (const [refreshDelay, expected] of [['100-200', 125000], ['5-20', 60000]]) {
+  test(`pacing review: REFRESH_DELAY ${refreshDelay} waits ${expected / 1000}s between checks`, () => {
+    const result = runCommand(`
+      const delays = [];
+      let reads = 0;
+      Math.random = () => 0.25;
+      VisaHttpClient.prototype.login = async () => ({});
+      VisaHttpClient.prototype.checkAvailableDate = async () => {
+        if (++reads === 3) {
+          console.log(JSON.stringify(delays));
+          process.exit(0);
+        }
+        return ['2037-01-01'];
+      };
+      globalThis.setTimeout = (callback, delay) => {
+        delays.push(delay);
+        queueMicrotask(callback);
+      };
+      await botCommand({ current: '2036-03-04' });
+    `, undefined, { REFRESH_DELAY: refreshDelay });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), [expected, expected]);
+  });
+}

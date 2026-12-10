@@ -231,6 +231,7 @@ export class VisaHttpClient {
       if (!critical) this.control?.throwIfStopped();
       await this.budget?.admit({ critical });
       if (!critical) this.control?.throwIfStopped();
+      this.onRequest?.();
       if (bookingPost) this.control && (this.control.submitted = true);
       const timeout = new AbortController();
       let timedOut = false;

@@ -33,23 +33,38 @@ function boolean(value, name) {
   throw new RangeError(`${name} must be true or false`);
 }
 
+export const shown = value => JSON.stringify(String(value))
+  .replace(/[\u007f-\u009f\u2028\u2029]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
 export function parseWeekdays(value, name) {
   if (!value || value.trim().toLowerCase() === 'all') return null;
 
   const days = value.split(',').map(d => d.trim().toLowerCase());
   if (days.some(d => !WEEKDAYS.includes(d))) {
-    console.error(`${name} must be "all" or a comma-separated list of ${WEEKDAYS.join(', ')}; got "${value}"`);
+    console.error(`${name} must be "all" or a comma-separated list of ${WEEKDAYS.join(', ')}; got ${shown(value)}`);
     process.exit(1);
   }
   return days.map(d => WEEKDAYS.indexOf(d));
 }
 
+// One consulate ID, or several separated by commas
+function parseFacilityIds(value) {
+  const ids = String(value || '').split(',').map(id => id.trim()).filter(Boolean);
+  if (ids.some(id => !/^\d+$/.test(id))) {
+    console.error(`FACILITY_ID must be one or more numeric IDs separated by commas; got ${shown(value)}`);
+    process.exit(1);
+  }
+  return [...new Set(ids)];
+}
+
 export function getConfig() {
+  const facilityIds = parseFacilityIds(process.env.FACILITY_ID);
   const config = {
     email: process.env.EMAIL,
     password: process.env.PASSWORD,
     scheduleId: process.env.SCHEDULE_ID,
-    facilityId: process.env.FACILITY_ID,
+    facilityId: facilityIds[0],
+    facilityIds,
     ascFacilityId: process.env.ASC_FACILITY_ID,
     countryCode: process.env.COUNTRY_CODE,
     maxDate: process.env.MAX_DATE,
@@ -68,6 +83,12 @@ export function getConfig() {
 function validateConfig(config) {
   if (config.ascWeekdays && !config.ascFacilityId) {
     console.error('ASC_FACILITY_ID is required when ASC_WEEKDAYS restricts days');
+    process.exit(1);
+  }
+
+  // An ASC facility belongs with one consulate; pairing it with several is not supported
+  if (config.ascFacilityId && config.facilityIds.length > 1) {
+    console.error('ASC_FACILITY_ID works with a single FACILITY_ID; watching several consulates is not supported with an ASC appointment');
     process.exit(1);
   }
 

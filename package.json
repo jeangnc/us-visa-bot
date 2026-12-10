@@ -9,7 +9,8 @@
     "test": "node --import ./test/setup.js --test --test-timeout=30000 \"test/*.test.js\"",
     "test:ci": "node --import ./test/setup.js --test --test-timeout=30000 --experimental-test-coverage \"test/*.test.js\"",
     "lint": "eslint . --max-warnings=0",
-    "dev": "node src/index.js"
+    "dev": "node src/index.js",
+    "watch": "node scripts/watch.js"
   },
   "author": "Jean Carlos Gonçalves",
   "license": "PolyForm-Noncommercial-1.0.0",

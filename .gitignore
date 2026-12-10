@@ -2,5 +2,6 @@ node_modules/*
 .env
 last-booking-response.html
 .request-budget.json
+.request-budget.json.lock
 .request-budget.json.*.tmp
 .bot-run.lock

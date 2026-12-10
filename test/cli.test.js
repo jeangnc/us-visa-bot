@@ -121,6 +121,7 @@ for (const refreshDelay of ['', '45']) {
       password: 'fake-password',
       scheduleId: '123',
       facilityId: '456',
+      facilityIds: ['456'],
       ascFacilityId: '789',
       countryCode: 'test',
       maxDate: '2030-06-30',

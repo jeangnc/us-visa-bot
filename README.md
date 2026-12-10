@@ -4,7 +4,8 @@ An automated bot that monitors and reschedules US visa interview appointments to
 
 ## Features
 
-- 🔄 Continuously monitors available appointment slots
+- 🔄 Continuously monitors available appointment slots — at one or several consulates
+- 🛡️ Paced to avoid rate limits: random delays, a daily request budget and automatic backoff
 - 📅 Automatically books earlier dates when found  
 - 🎯 Configurable target, minimum and maximum date constraints
 - 🗓️ Allowed weekdays, independently for the interview and ASC appointment
@@ -66,7 +67,7 @@ See [.env.example](.env.example) for a commented template.
 | `PASSWORD` | Your login password | Your credentials for ais.usvisa-info.com |
 | `COUNTRY_CODE` | Your country code | Found in URL: `https://ais.usvisa-info.com/en-{COUNTRY_CODE}/` <br>Examples: `br` (Brazil), `fr` (France), `de` (Germany) |
 | `SCHEDULE_ID` | Your appointment schedule ID | Found in URL when rescheduling: <br>`https://ais.usvisa-info.com/en-{COUNTRY_CODE}/niv/schedule/{SCHEDULE_ID}/continue_actions` |
-| `FACILITY_ID` | Your consulate facility ID | See [Finding Your Facility IDs](#finding-your-facility-ids) <br>Examples: Paris = `44`, Sao Paulo = `56` |
+| `FACILITY_ID` | Your consulate facility ID, or several separated by commas | See [Finding Your Facility IDs](#finding-your-facility-ids) <br>Examples: Paris = `44`, Sao Paulo = `56`; Canada: `89,92,94` (Calgary, Ottawa, Toronto). See [Several consulates](#several-consulates) |
 | `ASC_FACILITY_ID` | Your ASC (biometrics, "CASV" in Brazil) facility ID | Optional. **Required in countries with a separate ASC appointment** (e.g. Brazil, Mexico, Colombia): without it the site drops your existing ASC appointment. See [Finding Your Facility IDs](#finding-your-facility-ids) |
 | `MAX_DATE` | Latest acceptable interview date (YYYY-MM-DD) | Optional ceiling only; it does not enable monthly step-down. The `--max` flag overrides it |
 | `CONSULATE_WEEKDAYS` | Allowed interview weekdays | Optional: comma-separated `mon,tue,wed,thu,fri,sat,sun` (case-insensitive), or `all` (default). Example: `mon,wed` |
@@ -196,11 +197,11 @@ The allowance counts actual HTTP attempts, including login, redirects, failures,
 
 Once a booking POST has started, its result and required consulate/ASC confirmation are completed without an allowance pause. Logout also remains permitted. These safety requests are counted and can exceed the nominal allowance; the bot logs the overrun and does not start new monitoring/booking work until allowance is available. A booking redirect that would repeat its POST is treated as an uncertain outcome, not resubmitted.
 
-Request timestamps are saved in `.request-budget.json` in the checkout, without email, credentials, cookies, or appointment details. The allowance survives manual and automatic restarts. It is not shared across other checkouts or machines, and it is not an account-wide or IP-wide quota.
+Request timestamps are saved in `.request-budget.json` in the checkout, without email, credentials, cookies, or appointment details. The allowance survives manual and automatic restarts. The timestamp-array format from earlier versions is validated and migrated without resetting recorded usage. It is not shared across other checkouts or machines, and it is not an account-wide or IP-wide quota.
 
-Only one bot process may own `.bot-run.lock` in a checkout. A second process exits before login. Corrupt/unwritable accounting is never silently reset. If accounting fails after submission, verification still completes, the run exits nonzero, and the lock is retained to block an unsafe restart.
+Only one bot process may own `.bot-run.lock` in a checkout. The bot also reserves `.request-budget.json.lock` with its PID so earlier versions cannot spend the same allowance concurrently. A second process exits before login. Corrupt/unwritable accounting is never silently reset. If accounting fails after submission, verification still completes, the run exits nonzero, and both locks are retained to block an unsafe restart.
 
-To repair state, first confirm the old process has stopped. Restore a trustworthy ledger backup where available. If recorded usage cannot be recovered, leave the bot stopped for a full 24 hours after its last possible request before replacing the ledger; only then remove the stale lock. Do not delete an active lock or reset the ledger to bypass the allowance.
+To repair state, first confirm the old process has stopped. Restore a trustworthy ledger backup where available. If recorded usage cannot be recovered, leave the bot stopped for a full 24 hours after its last possible request before replacing the ledger; only then remove the stale locks. Do not delete an active lock or reset the ledger to bypass the allowance.
 
 ### Graceful stopping
 
@@ -214,7 +215,7 @@ No fresh login is performed just to log out. Forced termination (for example Tas
 
 The bot will:
 1. **Log in** to your account using provided credentials
-2. **Check** for available dates at the configured interval, subject to the rolling request allowance
+2. **Check** each configured facility in a random order, with an interruptible 5-12 second gap between facilities, subject to the rolling request allowance
 3. **Compare** found dates against your constraints:
    - Must be earlier than current date (`-c`)
    - Must be after minimum date (`-m`) if specified
@@ -232,6 +233,10 @@ The bot considers up to three distinct valid interview dates per check, earliest
 An unavailable date is cached for five minutes before its time/ASC lookups are repeated. The cache survives re-login and errors midway through a scan. Date and weekday safety checks still run before consulting the cache. This cooldown is distinct from the global five-minute POST backoff after a proven unchanged rejection.
 
 The three-date budget limits candidate probes, not total HTTP requests: ASC search may need several allowed-day lookups. This is a conservative request bound, not an officially verified safe rate. During a candidate's cooldown the bot does not probe its time/ASC availability, so a newly opened slot on that date may wait up to five minutes to be noticed.
+
+### Several consulates
+
+Set `FACILITY_ID` to several IDs, such as `89,92,94`, to watch more than one consulate. Each check asks the consulates for dates one after another, in a new random order each time and a few seconds apart, and stops at the first consulate with dates in range so the booking isn't delayed; the others wait for the next check. A booked date can still be moved earlier by a later check. The same rules as for one consulate apply to the dates found: up to three candidates earliest first, and at most one booking submission per check. A round counts as an empty date list only when every consulate returned none, so a consulate that simply has no dates does not start the one-hour pause. Several consulates cannot be combined with `ASC_FACILITY_ID`, because an ASC facility belongs with one consulate; that configuration stops before signing in.
 
 After a confirmed fallback booking, the current date, target check, and optional monthly step-down use the date actually booked. `--max` alone remains unchanged. The multi-date selection helper returns all valid dates; the existing single-date helper remains available for callers that only need the first.
 
@@ -251,6 +256,26 @@ After a confirmed fallback booking, the current date, target check, and optional
 [2023-07-16T10:30:08.000Z] Target date reached! Successfully booked appointment on 2023-07-15
 ```
 
+## Live table in the terminal
+
+Run the bot with its output going to `bot.log`, and watch it in a second terminal as a table — one row per round, one column per city:
+
+```bash
+node src/index.js -c 2027-03-01 -m 2026-11-20 >> bot.log 2>&1   # terminal 1: the bot
+npm run watch                                                     # terminal 2: Ctrl-C quits the table, not the bot
+```
+
+```text
+  TIME   │     CALGARY      │      OTTAWA      │     TORONTO      │ TOTAL │   NEXT
+ 14:31:07│ 2027-05-20 ×105  │      — none      │ 2027-06-25 ×33↑  │  138  │ 14:35:12
+ 14:35:24│ 2027-05-18 ×98↑  │      — none      │ 2027-06-25 ×31   │  129  │ 14:39:40
+```
+
+- Columns come from `FACILITY_ID`; ↑/↓ mark a city's earliest date moving earlier or later
+- Sign-ins, backoffs and errors appear as coloured banners between rows
+- A booking shows a big box and rings the terminal bell
+- It replays recent history first, then follows new lines live. To watch another file: `npm run watch -- path/to/file.log`
+
 ## Safety Features
 
 - ✅ **Read-only until booking** - Only books when better dates are found
@@ -259,6 +284,7 @@ After a confirmed fallback booking, the current date, target check, and optional
 - ✅ **Verified bookings** - Stops if the site does not confirm a booking, instead of retrying blindly
 - ✅ **POST backoff** - Proven unchanged rejections wait at least five minutes before another booking submission
 - ✅ **Graceful exit** - Stops automatically when target is reached
+- ✅ **Rate-limit friendly** - A configurable wait between checks with a 30 s minimum, and a rolling 24 h request cap (`DAILY_REQUEST_CAP`) kept across restarts
 - ✅ **Error recovery** - Backs off session failures and pauses for one hour after at least three empty date responses spanning five minutes
 - ✅ **Secure credentials** - Uses environment variables for sensitive data
 
