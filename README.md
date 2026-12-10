@@ -258,7 +258,32 @@ npm run watch                                                     # terminal 2: 
 - ✅ **Graceful exit** - Stops automatically when target is reached
 - ✅ **Rate-limit friendly** - A random wait between checks with a 60 s minimum, and a rolling 24 h request cap (`DAILY_REQUEST_CAP`) kept across restarts
 - ✅ **Error recovery** - Backs off session failures and pauses for one hour after at least three empty date responses spanning five minutes
+- ✅ **Signs out when stopped** - Ctrl-C, `kill` or a stop file signs out of the site and checks it worked; a booking in progress finishes first (see [Stopping](#stopping))
 - ✅ **Secure credentials** - Uses environment variables for sensitive data
+
+## Request log
+
+Every request is logged with what was asked, the HTTP status, how long the site took, and for date and time lookups what came back. The random pause between consulates is logged too, which helps spot a slowdown or a block early:
+
+```text
+[2026-10-29T19:02:57.988Z] request: GET sign-in page → 200 in 308ms
+[2026-10-29T19:02:58.187Z] request: POST sign-in → 302 in 168ms
+[2026-10-29T19:02:58.555Z] request: GET dates Calgary(89) → 200 in 412ms · 105 dates, earliest 2027-05-20
+[2026-10-29T19:02:58.556Z] pause 7.4s before Ottawa(92)
+[2026-10-29T19:03:06.012Z] request: GET dates Ottawa(92) → failed after 30012ms (ECONNRESET)
+```
+
+URLs are never logged, since they hold your schedule ID, and text from the site is escaped so it can't add or rewrite log lines.
+
+## Stopping
+
+Ctrl-C, `kill` (SIGTERM), or creating a `.stop-request` file in the project folder (the way to stop it on Windows) all do the same thing:
+
+1. A booking already under way finishes first, including the checks before and after the submission. Stopping a second time during it exits at once and tells you to check your appointment on the site.
+2. The bot signs out, the same as the site's Sign Out link, then checks the sign-out: the account page must now redirect to the sign-in page. It logs `sign-out confirmed` or `sign-out NOT confirmed: <reason>`, waiting at most 20 s.
+3. Nothing new starts after a stop request: no new check, and no booking of dates that arrive afterwards.
+
+When the bot finishes on its own (target date reached, or the max date has passed), it signs out the same way. A session lost to an error isn't signed out, since there's nothing left to sign out of.
 
 ## Testing
 
@@ -271,6 +296,8 @@ The tests run offline against stubbed clients and HTTP fixtures, with unmocked r
 Fallback regressions cover multiple candidates, safety-stop outcomes, one POST per scan, the three-distinct-date budget, exact cache expiry, re-login preservation, and command-state updates after booking the second date.
 
 The empty-list regressions run the real monitoring command with stubbed requests and controlled timers: they check both the count and five-minute window, all 3,600 seconds without requests, history across short retries, a fresh count after cooldown, exponential login backoff, and preserved booking constraints. A repeated-cooldown test counts command entries across twenty cooldowns instead of depending on Node's internal promise counts.
+
+The request-log and stopping regressions (`request log review:`) check sign-out confirmation against HTTP fixtures, escaping, and that no URL or schedule ID is logged. They also run a real bot process with a stubbed site, stopped while idle, mid-sign-in, mid-check and mid-booking. The tests keep the request count and stop file in throwaway files (`REQUEST_BUDGET_FILE` and `STOP_REQUEST_FILE`, set in `test/setup.js`).
 
 ## Contributing
 

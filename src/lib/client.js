@@ -1,8 +1,9 @@
 import fetch from "node-fetch";
 import * as cheerio from 'cheerio';
 import { writeFile } from 'node:fs/promises';
-import { log, parseDate } from './utils.js';
+import { log, parseDate, printable } from './utils.js';
 import { getBaseUri } from './config.js';
+import { facilityName } from './facilities.js';
 
 const MONTHS = [
   'january', 'february', 'march', 'april', 'may', 'june',
@@ -22,6 +23,7 @@ export class BookingSubmissionError extends Error {}
 export class VisaHttpClient {
   constructor(countryCode, email, password) {
     this.baseUri = getBaseUri(countryCode);
+    this.countryCode = countryCode;
     this.email = email;
     this.password = password;
   }
@@ -30,7 +32,7 @@ export class VisaHttpClient {
   async login() {
     log('Logging in');
 
-    const anonymousHeaders = await this._anonymousRequest(`${this.baseUri}/users/sign_in`)
+    const anonymousHeaders = await this._anonymousRequest(`${this.baseUri}/users/sign_in`, {}, 'GET sign-in page')
       .then(response => this._extractHeaders(response));
 
     const loginData = {
@@ -41,7 +43,7 @@ export class VisaHttpClient {
       'commit': 'Sign In'
     };
 
-    return this._submitForm(`${this.baseUri}/users/sign_in`, anonymousHeaders, loginData)
+    return this._submitForm(`${this.baseUri}/users/sign_in`, anonymousHeaders, loginData, 'POST sign-in')
       .then(res => ({
         ...anonymousHeaders,
         'Cookie': this._extractRelevantCookies(res)
@@ -52,20 +54,27 @@ export class VisaHttpClient {
   async checkAvailableDate(headers, scheduleId, facilityId, query = '') {
     const url = `${this.baseUri}/schedule/${scheduleId}/appointment/days/${facilityId}.json?appointments[expedite]=false${query}`;
 
-    return this._jsonRequest(url, headers)
+    return this._jsonRequest(url, headers, `GET dates ${this._city(facilityId)}`, data => {
+      if (!Array.isArray(data)) return null;
+      const dates = data.map(item => item?.date).sort();
+      return dates.length ? `${dates.length} dates, earliest ${dates[0]}` : '0 dates';
+    })
       .then(data => data.map(item => item.date));
   }
 
   async checkAvailableTime(headers, scheduleId, facilityId, date, query = '') {
     const url = `${this.baseUri}/schedule/${scheduleId}/appointment/times/${facilityId}.json?date=${date}&appointments[expedite]=false${query}`;
 
-    return this._jsonRequest(url, headers)
+    return this._jsonRequest(url, headers, `GET times ${this._city(facilityId)} ${date}`, data => {
+      const times = [...(data?.business_times || []), ...(data?.available_times || [])];
+      return times.length ? `${times.length} times, first ${times[0]}` : '0 times';
+    })
       .then(data => data['business_times'][0] || data['available_times'][0]);
   }
 
   // Only a complete, recognized form without a warning establishes the no-counter flow.
   async remainingAttempts(headers, scheduleId) {
-    const response = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers);
+    const response = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/appointment`, headers, 'GET reschedule page (attempts left)');
     if (!response.ok) {
       log(`remaining-attempt counter is unreadable: HTTP ${response.status}`);
       return { kind: 'unknown' };
@@ -89,7 +98,7 @@ export class VisaHttpClient {
 
   // Return recognized slots as ISO dates, 24-hour times, and normalized display text.
   async currentAppointment(headers, scheduleId) {
-    const actionsResponse = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/continue_actions`, headers);
+    const actionsResponse = await this._anonymousRequest(`${this.baseUri}/schedule/${scheduleId}/continue_actions`, headers, 'GET appointment actions');
     if (!actionsResponse.ok) {
       log(`appointment actions are unreadable: HTTP ${actionsResponse.status}`);
       return null;
@@ -98,7 +107,7 @@ export class VisaHttpClient {
     const groupHref = actions.$('a[href*="/groups/"]').attr('href');
     if (!groupHref) return null;
 
-    const response = await this._anonymousRequest(new URL(groupHref, this.baseUri).href, actions.headers);
+    const response = await this._anonymousRequest(new URL(groupHref, this.baseUri).href, actions.headers, 'GET appointment details');
     if (!response.ok) {
       log(`appointment details are unreadable: HTTP ${response.status}`);
       return null;
@@ -114,7 +123,7 @@ export class VisaHttpClient {
     const url = `${this.baseUri}/schedule/${scheduleId}/appointment`;
 
     // Same GET forms the browser walks: limit warning ("I understand") -> applicant picker -> reschedule form
-    let page = await this._anonymousRequest(`${url}?confirmed_limit_message=1&commit=Continue`, headers)
+    let page = await this._anonymousRequest(`${url}?confirmed_limit_message=1&commit=Continue`, headers, 'GET reschedule form')
       .then(response => this._loadPage(response));
 
     // Group schedules: select every applicant, "Continue" stores the selection in the session
@@ -126,7 +135,7 @@ export class VisaHttpClient {
         ['confirmed_limit_message', '1'],
         ['commit', 'Continue']
       ]);
-      page = await this._anonymousRequest(`${url}?${query}`, page.headers)
+      page = await this._anonymousRequest(`${url}?${query}`, page.headers, 'GET reschedule form (applicants selected)')
         .then(response => this._loadPage(response));
     }
 
@@ -157,7 +166,7 @@ export class VisaHttpClient {
 
     let res, html;
     try {
-      res = await this._submitFormWithRedirect(url, page.headers, bookingData);
+      res = await this._submitFormWithRedirect(url, page.headers, bookingData, `POST book ${this._city(facilityId)} ${date} ${printable(time)}`);
       html = await res.text();
     } catch (cause) {
       throw new BookingSubmissionError(
@@ -176,6 +185,38 @@ export class VisaHttpClient {
     return true;
   }
 
+  // Signs the session out, the same as the site's "Sign Out" link (a plain GET), then checks it:
+  // with the cookie the site hands back, the account page must now redirect to this site's
+  // sign-in page. Never waits on the request budget; both requests are still counted.
+  async logout(headers) {
+    const out = await this._timed('GET sign-out', fetch(`${this.baseUri}/users/sign_out`, {
+      agent: this._countRequest,
+      redirect: 'manual',
+      headers: { ...headers, 'Accept': 'text/html' }
+    }));
+    out.body?.resume?.();
+    if (out.status >= 400) return { confirmed: false, detail: `sign-out answered ${out.status}` };
+
+    const cookie = out.headers.get('set-cookie') ? this._extractRelevantCookies(out) : headers?.Cookie;
+    const check = await this._timed('GET account check', fetch(`${this.baseUri}/account`, {
+      agent: this._countRequest,
+      redirect: 'manual',
+      headers: { ...headers, 'Cookie': cookie, 'Accept': 'text/html' }
+    }));
+    check.body?.resume?.();
+    const location = check.headers.get('location') || '';
+    let target = null;
+    try { target = new URL(location, this.baseUri); } catch { /* not a usable address */ }
+    const site = new URL(this.baseUri);
+    if (check.status >= 300 && check.status < 400 && target?.origin === site.origin &&
+        target.pathname === `${site.pathname}/users/sign_in`) {
+      return { confirmed: true, detail: 'account page now redirects to sign-in' };
+    }
+    // Long numbers (schedule and applicant IDs) are masked; the rest is escaped
+    const where = location ? ` → ${printable(location.replace(/^https?:\/\/[^/]+/, '').replace(/\d{6,}/g, '…'))}` : '';
+    return { confirmed: false, detail: `account page still answered ${check.status}${where}` };
+  }
+
   // Private request methods. Each passes _countRequest as the agent: node-fetch resolves a function
   // agent once per request it sends, redirect hops and failed attempts included, so onRequest sees
   // every HTTP request without the requests themselves changing (it returns no agent: the default one).
@@ -183,8 +224,8 @@ export class VisaHttpClient {
     this.onRequest?.();
   };
 
-  async _anonymousRequest(url, headers = {}) {
-    return fetch(url, {
+  async _anonymousRequest(url, headers = {}, label = 'GET page') {
+    return this._timed(label, fetch(url, {
       agent: this._countRequest,
       headers: {
         "User-Agent": "",
@@ -193,11 +234,12 @@ export class VisaHttpClient {
         "Connection": "keep-alive",
         ...headers
       }
-    });
+    }));
   }
 
-  async _jsonRequest(url, headers = {}) {
-    return fetch(url, {
+  // describe(body) adds what came back to the request's log line, e.g. "0 dates"
+  async _jsonRequest(url, headers = {}, label = 'GET json', describe = null) {
+    const res = await this._timed(label, fetch(url, {
       agent: this._countRequest,
       headers: {
         ...headers,
@@ -205,13 +247,24 @@ export class VisaHttpClient {
         "X-Requested-With": "XMLHttpRequest"
       },
       cache: "no-store"
-    })
-      .then(r => r.json())
-      .then(r => this._handleErrors(r));
+    }), false);
+    let body;
+    try {
+      body = await res.json();
+    } catch (err) {
+      log(`request: ${label} → ${res.status}, unreadable body (${printable(err.message)})${this._took(res)}`);
+      throw err;
+    }
+    let what = null;
+    try {
+      what = body?.error ? `error: ${body.error}` : describe?.(body);
+    } catch { /* an unexpected shape is left to _handleErrors and the caller */ }
+    log(`request: ${label} → ${res.status}${this._took(res)}${what ? ` · ${printable(what)}` : ''}`);
+    return this._handleErrors(body);
   }
 
-  async _submitForm(url, headers = {}, formData = {}) {
-    return fetch(url, {
+  async _submitForm(url, headers = {}, formData = {}, label = 'POST form') {
+    return this._timed(label, fetch(url, {
       agent: this._countRequest,
       method: "POST",
       headers: {
@@ -219,11 +272,11 @@ export class VisaHttpClient {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
       },
       body: new URLSearchParams(formData)
-    });
+    }));
   }
 
-  async _submitFormWithRedirect(url, headers = {}, formData = {}) {
-    return fetch(url, {
+  async _submitFormWithRedirect(url, headers = {}, formData = {}, label = 'POST form') {
+    return this._timed(label, fetch(url, {
       agent: this._countRequest,
       method: "POST",
       redirect: "follow",
@@ -232,7 +285,34 @@ export class VisaHttpClient {
         'Content-Type': 'application/x-www-form-urlencoded'
       },
       body: new URLSearchParams(formData)
-    });
+    }));
+  }
+
+  // One log line per request: what was asked (never the URL, which holds account IDs),
+  // the HTTP status and how long the site took. Failures are logged and passed on unchanged.
+  // JSON requests log once their body is read instead (logNow = false).
+  async _timed(label, request, logNow = true) {
+    const started = Date.now();
+    let res;
+    try {
+      res = await request;
+    } catch (err) {
+      // node-fetch puts the full URL (with account IDs) in its messages: log the code, or the message without URLs
+      const reason = err.code || String(err.message).replace(/https?:\/\/\S+/g, '…');
+      log(`request: ${label} → failed after ${Date.now() - started}ms (${printable(reason)})`);
+      throw err;
+    }
+    res.timing = { started };
+    if (logNow) log(`request: ${label} → ${res.status}${this._took(res)}`);
+    return res;
+  }
+
+  _took(res) {
+    return `${res.redirected ? ' after redirect' : ''} in ${Date.now() - res.timing.started}ms`;
+  }
+
+  _city(facilityId) {
+    return `${facilityName(this.countryCode, facilityId)}(${facilityId})`;
   }
 
   // Private utility methods

@@ -63,7 +63,22 @@ export class Bot {
   async initialize() {
     log('Initializing visa bot...');
     await this.budget?.wait(2); // sign-in page + form submit
-    return await this.client.login();
+    // A stop that arrives mid sign-in waits for it (signingIn), then signs that session out
+    this.signingIn = this.client.login();
+    try {
+      this.session = await this.signingIn;
+    } finally {
+      this.signingIn = null;
+    }
+    return this.session;
+  }
+
+  // Signs the open session out and checks it worked. Returns { confirmed, detail }.
+  async logout() {
+    if (!this.session) return { confirmed: false, detail: 'no open session' };
+    const session = this.session;
+    this.session = null;
+    return this.client.logout(session);
   }
 
   isLikelyRateLimited() {
@@ -92,7 +107,11 @@ export class Bot {
     let anyDates = false;
     this.dateFacilities = new Map();
     for (const [i, facilityId] of facilities.entries()) {
-      if (i > 0) await sleep(FACILITY_GAP_MIN + Math.random() * (FACILITY_GAP_MAX - FACILITY_GAP_MIN));
+      if (i > 0) {
+        const gap = FACILITY_GAP_MIN + Math.random() * (FACILITY_GAP_MAX - FACILITY_GAP_MIN);
+        log(`pause ${gap.toFixed(1)}s before ${facilityName(this.config.countryCode, facilityId)}(${facilityId})`);
+        await sleep(gap);
+      }
       await this.budget?.wait();
       const at = several ? `${facilityName(this.config.countryCode, facilityId)}(${facilityId}): ` : '';
       const dates = await this.client.checkAvailableDate(
@@ -192,7 +211,18 @@ export class Bot {
     return ids.map(f => `${facilityName(this.config.countryCode, f)}(${f})`).join(', ');
   }
 
+  // While this runs, `booking` is set: a stop request waits for the whole check, including
+  // the reads before and after the POST, so an outcome is never left unverified
   async bookEarliest(sessionHeaders, dates, maxDate) {
+    this.booking = true;
+    try {
+      return await this._bookEarliest(sessionHeaders, dates, maxDate);
+    } finally {
+      this.booking = false;
+    }
+  }
+
+  async _bookEarliest(sessionHeaders, dates, maxDate) {
     for (const [pause, retryAt] of this.unavailableDates) {
       if (retryAt <= Date.now()) this.unavailableDates.delete(pause);
     }
